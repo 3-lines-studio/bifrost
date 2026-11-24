@@ -174,3 +174,15 @@ func TestSvelteViewNavigationAndMetadataModules(t *testing.T) {
 		t.Fatalf("Svelte pending module missing RouteLoading:\n%s", out.Pending)
 	}
 }
+
+func TestServerEntriesAvoidStaticOptionalHeadAccess(t *testing.T) {
+	for _, fw := range []Framework{React{}, Solid{}} {
+		entry := fw.ServerEntry(`"./page.tsx"`)
+		if strings.Contains(entry, "M.renderHead") || strings.Contains(entry, "M.Head") {
+			t.Fatalf("%s ServerEntry accesses optional head exports statically:\n%s", fw.Name(), entry)
+		}
+		if !strings.Contains(entry, "Reflect.get(M, 'renderHead')") || !strings.Contains(entry, "Reflect.get(M, 'Head')") {
+			t.Fatalf("%s ServerEntry missing Reflect.get lookup:\n%s", fw.Name(), entry)
+		}
+	}
+}

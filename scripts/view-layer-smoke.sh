@@ -56,6 +56,7 @@ replace github.com/3-lines-studio/bifrost => $root
 MOD
 
 "$cli" build "$app" >"$tmp/build.log" 2>&1
+! grep -q "IMPORT_IS_UNDEFINED" "$tmp/build.log"
 port=$((18300 + RANDOM % 400))
 BIFROST_ADDR=127.0.0.1:$port "$app/.bifrost/bifrost-app" >"$tmp/server.log" 2>&1 &
 server_pid=$!
