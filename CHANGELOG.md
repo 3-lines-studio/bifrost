@@ -2,6 +2,15 @@
 
 Notable changes, newest first. Releases are tagged `vMAJOR.MINOR.PATCH`.
 
+## v1.4.0
+
+### View frameworks
+
+- Bifrost now supports React 19, SolidJS 2, and Svelte 5 as App Router view layers behind `internal/view`. React stays the default; `bifrost init --framework react|solid|svelte` scaffolds the chosen framework, and `build`, `dev`, and `routes` detect it from `package.json`.
+- `Config.Framework` declares the framework for a built app, and the manifest schema is now 5: `toolchain.view` and `toolchain.viewVersion` replace `toolchain.react`, and `spec.framework` binds the manifest to the framework it was built for.
+- App Router layouts, templates, `loading`, `error`, `not-found`, `metadata` / `generateMetadata`, SSR streaming, and client-side navigation (`virtual:bifrost/navigation`) work across React, SolidJS, and Svelte.
+- The App Router release gate runs end-to-end build and SSR smoke tests for all three frameworks (`scripts/view-layer-smoke.sh`).
+
 ## v1.3.12 – v1.3.18
 
 ### App Router

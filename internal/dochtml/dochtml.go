@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/3-lines-studio/bifrost/internal/protocol"
+	"github.com/3-lines-studio/bifrost/internal/view"
 )
 
 const (
@@ -32,7 +33,7 @@ type Shell struct {
 }
 
 // NewShell builds the shell for the given client assets.
-func NewShell(assets protocol.AssetSet) (Shell, error) {
+func NewShell(assets protocol.AssetSet, fw view.Framework) (Shell, error) {
 	if assets.Entry.Path == "" {
 		return Shell{}, errors.New("bifrost: missing client entry")
 	}
@@ -49,9 +50,10 @@ func NewShell(assets protocol.AssetSet) (Shell, error) {
 	}
 	entryURL := FrontendAssetURL(assets.Entry.Path)
 	if strings.HasPrefix(entryURL, DevPrefix) {
-		after.WriteString(`<script type="module">import RefreshRuntime from "` + html.EscapeString(DevPrefix+"@react-refresh") + `";RefreshRuntime.injectIntoGlobalHook(window);window.$RefreshReg$=()=>{};window.$RefreshSig$=()=>type=>type;window.__vite_plugin_react_preamble_installed__=true;</script>`)
+		after.WriteString(fw.Preamble(DevPrefix))
 		after.WriteString(`<script type="module" src="` + html.EscapeString(DevPrefix+"@vite/client") + `"></script>`)
 	}
+	after.WriteString(fw.HydrationScript())
 	after.WriteString(`<link rel="modulepreload" fetchpriority="low" href="`)
 	after.WriteString(html.EscapeString(entryURL))
 	after.WriteString(`"></head><body><div id="app">`)

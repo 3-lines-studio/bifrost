@@ -23,6 +23,7 @@ import (
 
 	"github.com/3-lines-studio/bifrost/internal/dochtml"
 	"github.com/3-lines-studio/bifrost/internal/protocol"
+	viewlayer "github.com/3-lines-studio/bifrost/internal/view"
 )
 
 type renderRequest struct {
@@ -99,6 +100,10 @@ func compileRuntime(app *App, assets fs.FS, manifest *compiledManifest, render r
 		}
 		state.devProxy = newDevelopmentProxy(port)
 	}
+	fw, err := viewlayer.For(manifest.manifest.Toolchain.View)
+	if err != nil {
+		return nil, err
+	}
 	for pattern, builtRoute := range manifest.routes {
 		declaration := declarations[pattern]
 		view := manifest.views[builtRoute.ViewID]
@@ -108,15 +113,16 @@ func compileRuntime(app *App, assets fs.FS, manifest *compiledManifest, render r
 			serverEntry = view.Server.Entry.Path
 		}
 		if devDir != "" {
-			clientFile := filepath.Join(devDir, "entries", view.ID+"-client.tsx")
+			clientName, serverName := fw.EntryFiles(view.ID)
+			clientFile := filepath.Join(devDir, "entries", clientName)
 			clientModule := (&url.URL{Path: dochtml.DevPrefix + "@fs" + filepath.ToSlash(clientFile)}).EscapedPath()
 			clientAssets = protocol.AssetSet{Entry: protocol.FileRef{Path: clientModule}}
 			if view.Mode == "hydrate" {
-				serverFile := filepath.Join(devDir, "entries", view.ID+"-server.tsx")
+				serverFile := filepath.Join(devDir, "entries", serverName)
 				serverEntry = (&url.URL{Path: "/@fs" + filepath.ToSlash(serverFile)}).EscapedPath()
 			}
 		}
-		shell, err := dochtml.NewShell(clientAssets)
+		shell, err := dochtml.NewShell(clientAssets, fw)
 		if err != nil {
 			return nil, fmt.Errorf("bifrost: compile route %q shell: %w", pattern, err)
 		}

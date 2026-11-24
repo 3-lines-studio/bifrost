@@ -10,6 +10,7 @@ import (
 
 	"github.com/3-lines-studio/bifrost/internal/dochtml"
 	"github.com/3-lines-studio/bifrost/internal/protocol"
+	"github.com/3-lines-studio/bifrost/internal/view"
 )
 
 type benchmarkWriter struct {
@@ -104,7 +105,7 @@ func (benchmarkRenderer) Render(_ context.Context, _ renderRequest, sink renderS
 func (benchmarkRenderer) Close(context.Context) error { return nil }
 
 func BenchmarkServerHandlerGoOverhead(b *testing.B) {
-	shell, _ := dochtml.NewShell(protocol.AssetSet{Entry: protocol.FileRef{Path: "dist/app.js"}})
+	shell, _ := dochtml.NewShell(protocol.AssetSet{Entry: protocol.FileRef{Path: "dist/app.js"}}, view.Default())
 	handler := &serverPageHandler{pattern: "/", shell: shell, entry: "ssr/app.js", render: benchmarkRenderer{}, limits: Limits{MaxPropsBytes: defaultMaxPropsBytes, MaxHeadBytes: defaultMaxHeadBytes, MaxFrameBytes: defaultMaxFrameBytes}}
 	request, _ := http.NewRequest(http.MethodGet, "/", nil)
 	writer := newBenchmarkWriter()
@@ -116,7 +117,7 @@ func BenchmarkServerHandlerGoOverhead(b *testing.B) {
 }
 
 func BenchmarkDocumentStreaming(b *testing.B) {
-	shell, _ := dochtml.NewShell(protocol.AssetSet{Entry: protocol.FileRef{Path: "dist/app.js"}})
+	shell, _ := dochtml.NewShell(protocol.AssetSet{Entry: protocol.FileRef{Path: "dist/app.js"}}, view.Default())
 	props, _ := marshalProps(map[string]any{"name": "Don", "count": 42})
 	b.ReportAllocs()
 	b.SetBytes(int64(len(props)))

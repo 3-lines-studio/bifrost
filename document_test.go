@@ -8,6 +8,7 @@ import (
 
 	"github.com/3-lines-studio/bifrost/internal/dochtml"
 	"github.com/3-lines-studio/bifrost/internal/protocol"
+	"github.com/3-lines-studio/bifrost/internal/view"
 )
 
 func TestRawPropsAreValidatedCompactedAndEscaped(t *testing.T) {
@@ -86,7 +87,7 @@ func TestDocumentGivesModulePreloadsLowPriority(t *testing.T) {
 	shell, err := dochtml.NewShell(protocol.AssetSet{
 		Entry:   protocol.FileRef{Path: "dist/app.js"},
 		Imports: []protocol.FileRef{{Path: "dist/vendor.js"}},
-	})
+	}, view.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +101,7 @@ func TestDocumentGivesModulePreloadsLowPriority(t *testing.T) {
 }
 
 func TestDevelopmentDocumentIncludesViteRuntime(t *testing.T) {
-	shell, err := dochtml.NewShell(protocol.AssetSet{Entry: protocol.FileRef{Path: dochtml.DevPrefix + "@fs/app.tsx"}})
+	shell, err := dochtml.NewShell(protocol.AssetSet{Entry: protocol.FileRef{Path: dochtml.DevPrefix + "@fs/app.tsx"}}, view.Default())
 	if err != nil {
 		t.Fatal(err)
 	}

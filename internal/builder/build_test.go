@@ -8,6 +8,7 @@ import (
 
 	"github.com/3-lines-studio/bifrost/internal/protocol"
 	"github.com/3-lines-studio/bifrost/internal/renderproc"
+	"github.com/3-lines-studio/bifrost/internal/view"
 )
 
 func TestPlanViewsDeduplicatesSharedViews(t *testing.T) {
@@ -16,7 +17,7 @@ func TestPlanViewsDeduplicatesSharedViews(t *testing.T) {
 		{Pattern: "/b", View: "pages/shared.tsx", Kind: "static"},
 		{Pattern: "/client", View: "pages/shared.tsx", Kind: "client"},
 	}}}
-	plans, routes, _, err := planViews(describe, t.TempDir(), nil)
+	plans, routes, _, err := planViews(describe, t.TempDir(), nil, view.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,9 +101,6 @@ func TestSupportedToolVersions(t *testing.T) {
 	if !supportedViteVersion("8.2.1") || supportedViteVersion("7.0.0") {
 		t.Fatal("unexpected Vite version policy")
 	}
-	if majorMinorVersion("19.2.4") != "19.2" || majorMinorVersion("bad") != "" {
-		t.Fatal("unexpected React version parsing")
-	}
 }
 
 func TestReadPackageVersionWalksMonorepoParents(t *testing.T) {
@@ -118,7 +116,7 @@ func TestReadPackageVersionWalksMonorepoParents(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(packageDir, "package.json"), []byte(`{"version":"8.2.1"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got := readPackageVersion(app, "vite"); got != "8.2.1" {
+	if got := view.PackageVersion(app, "vite"); got != "8.2.1" {
 		t.Fatalf("version = %q", got)
 	}
 }
@@ -218,7 +216,7 @@ func TestWriteEntriesPassesAbortSignalToReact(t *testing.T) {
 		ClientFile: filepath.Join(root, "entries", "client.tsx"),
 		ServerFile: filepath.Join(root, "entries", "server.tsx"),
 	}
-	if err := writeEntries(root, root, []viewPlan{plan}, nil, ""); err != nil {
+	if err := writeEntries(root, root, []viewPlan{plan}, nil, "", view.Default()); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(plan.ServerFile)
@@ -248,7 +246,7 @@ func TestWriteEntriesAddsReloadOnlyInDevelopment(t *testing.T) {
 		Mode:       "mount",
 		ClientFile: filepath.Join(root, "entries", "client.tsx"),
 	}
-	if err := writeEntries(root, root, []viewPlan{plan}, nil, digest("build")); err != nil {
+	if err := writeEntries(root, root, []viewPlan{plan}, nil, digest("build"), view.Default()); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(plan.ClientFile)
@@ -259,7 +257,7 @@ func TestWriteEntriesAddsReloadOnlyInDevelopment(t *testing.T) {
 		t.Fatal("development entry has no reload polling")
 	}
 
-	if err := writeEntries(root, root, []viewPlan{plan}, nil, ""); err != nil {
+	if err := writeEntries(root, root, []viewPlan{plan}, nil, "", view.Default()); err != nil {
 		t.Fatal(err)
 	}
 	data, _ = os.ReadFile(plan.ClientFile)

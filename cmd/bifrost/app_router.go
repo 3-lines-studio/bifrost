@@ -18,6 +18,7 @@ import (
 
 	"github.com/3-lines-studio/bifrost"
 	"github.com/3-lines-studio/bifrost/internal/builder"
+	"github.com/3-lines-studio/bifrost/internal/view"
 )
 
 type routeParam struct {
@@ -64,6 +65,15 @@ type goDir struct {
 	HTTPMethods []string
 }
 
+var viewLayer = view.Default()
+
+var viewStyles = viewLayer.Names()
+
+func useFramework(dir string) {
+	viewLayer = view.Detect(dir)
+	viewStyles = viewLayer.Names()
+}
+
 func appRouterRoots(dir, packagePath string) (string, string, bool, error) {
 	projectRoot := packagePath
 	if !filepath.IsAbs(projectRoot) {
@@ -73,10 +83,11 @@ func appRouterRoots(dir, packagePath string) (string, string, bool, error) {
 	if err != nil {
 		return "", "", false, err
 	}
-	rootPage := fileExists(filepath.Join(projectRoot, "page.tsx"))
-	appPage := fileExists(filepath.Join(projectRoot, "app", "page.tsx"))
+	useFramework(projectRoot)
+	rootPage := fileExists(filepath.Join(projectRoot, viewStyles.Page))
+	appPage := fileExists(filepath.Join(projectRoot, "app", viewStyles.Page))
 	if rootPage && appPage {
-		return "", "", false, errors.New("bifrost: both page.tsx and app/page.tsx define the route root")
+		return "", "", false, fmt.Errorf("bifrost: both %s and app/%s define the route root", viewStyles.Page, viewStyles.Page)
 	}
 	if rootPage {
 		return projectRoot, projectRoot, true, nil
@@ -97,7 +108,7 @@ func appRouterHint(projectRoot string, err error) error {
 	if hasPage(projectRoot) || hasMarker(projectRoot) || !hasGoFile(projectRoot) {
 		return err
 	}
-	return fmt.Errorf("%w\nbifrost: %s has route.go but no page.tsx and no app directory; an App Router app needs one of them", err, filepath.ToSlash(projectRoot))
+	return fmt.Errorf("%w\nbifrost: %s has route.go but no %s and no app directory; an App Router app needs one of them", err, filepath.ToSlash(projectRoot), viewStyles.Page)
 }
 
 func walkTree(root string, match func(path string, entry os.DirEntry) bool) bool {
@@ -120,7 +131,7 @@ func walkTree(root string, match func(path string, entry os.DirEntry) bool) bool
 
 func hasPage(root string) bool {
 	return walkTree(root, func(_ string, entry os.DirEntry) bool {
-		return !entry.IsDir() && entry.Name() == "page.tsx"
+		return !entry.IsDir() && entry.Name() == viewStyles.Page
 	})
 }
 
@@ -201,7 +212,7 @@ func prepareAppRouter(ctx context.Context, projectRoot, routeRoot string, render
 		return appRouter{}, err
 	}
 	if len(routes) == 0 && len(goDirs) == 0 {
-		return appRouter{}, fmt.Errorf("bifrost: no page.tsx or route.go found under %s", routeRoot)
+		return appRouter{}, fmt.Errorf("bifrost: no %s or route.go found under %s", viewStyles.Page, routeRoot)
 	}
 	routes, err = appendNotFoundRoutes(routeRoot, routes)
 	if err != nil {
@@ -267,7 +278,7 @@ func prepareAppRouter(ctx context.Context, projectRoot, routeRoot string, render
 		}
 		for _, method := range directory.HTTPMethods {
 			if method == "Get" || method == "Head" {
-				return appRouter{}, fmt.Errorf("bifrost: %s in %s/route.go conflicts with page.tsx", method, directory.Directory)
+				return appRouter{}, fmt.Errorf("bifrost: %s in %s/route.go conflicts with %s", method, directory.Directory, viewStyles.Page)
 			}
 		}
 	}
@@ -333,7 +344,7 @@ func discoverRoutes(root string) ([]appRoute, error) {
 		if entry.IsDir() {
 			return nil
 		}
-		if entry.Name() != "page.tsx" {
+		if entry.Name() != viewStyles.Page {
 			if !isRouteView(entry.Name()) || !hasHeadExport(filePath) {
 				return nil
 			}
@@ -341,7 +352,7 @@ func discoverRoutes(root string) ([]appRoute, error) {
 			if err != nil {
 				return err
 			}
-			return fmt.Errorf("bifrost: %s exports Head; keep it in page.tsx", filepath.ToSlash(relative))
+			return fmt.Errorf("bifrost: %s exports Head; keep it in %s", filepath.ToSlash(relative), viewStyles.Page)
 		}
 		directory := filepath.Dir(filePath)
 		relative, err := filepath.Rel(root, directory)
@@ -384,7 +395,7 @@ func appendNotFoundRoutes(root string, routes []appRoute) ([]appRoute, error) {
 		} else if skip {
 			return filepath.SkipDir
 		}
-		if entry.IsDir() || entry.Name() != "not-found.tsx" {
+		if entry.IsDir() || entry.Name() != viewStyles.NotFound {
 			return nil
 		}
 		relative, err := filepath.Rel(root, filepath.Dir(filePath))
@@ -464,9 +475,9 @@ func writeViews(projectRoot, routeRoot string, routes []appRoute) error {
 				layouts = append(layouts, wrapper.Path)
 			}
 		}
-		errors := inheritedFiles(routeRoot, routes[index].Directory, "error.tsx")
-		notFound := inheritedFiles(routeRoot, routes[index].Directory, "not-found.tsx")
-		loadings := inheritedFiles(routeRoot, routes[index].Directory, "loading.tsx")
+		errors := inheritedFiles(routeRoot, routes[index].Directory, viewStyles.Error)
+		notFound := inheritedFiles(routeRoot, routes[index].Directory, viewStyles.NotFound)
+		loadings := inheritedFiles(routeRoot, routes[index].Directory, viewStyles.Loading)
 		if routes[index].NotFoundPage {
 			errors = nil
 			notFound = nil
@@ -479,9 +490,6 @@ func writeViews(projectRoot, routeRoot string, routes []appRoute) error {
 		if len(loadings) > 0 {
 			routes[index].LoadingView = loadings[len(loadings)-1]
 		}
-		var imports strings.Builder
-		imports.WriteString("import { Fragment } from 'react';\n")
-		imports.WriteString("import { RouteProvider } from 'virtual:bifrost/navigation';\n")
 		pageView := filepath.Join(routeRoot, filepath.FromSlash(routes[index].View))
 		metadata, err := metadataSources(append(slices.Clone(layouts), pageView))
 		if err != nil {
@@ -490,110 +498,99 @@ func writeViews(projectRoot, routeRoot string, routes []appRoute) error {
 		if routes[index].HasHead && len(metadata) > 0 {
 			return fmt.Errorf("bifrost: %s exports both Head and metadata; keep one", filepath.ToSlash(routes[index].View))
 		}
+		pageExport := "Page"
+		if routes[index].NotFoundPage {
+			pageExport = "NotFound"
+		}
+		pageImport, err := sourceImport(pageView, pageExport, "RoutePage")
+		if err != nil {
+			return err
+		}
+		spec := view.Spec{
+			Page:              pageImport,
+			NotFoundPage:      routes[index].NotFoundPage,
+			MetadataUsesProps: metadataUsesProps(metadata),
+		}
 		for metadataIndex, source := range metadata {
 			name, local := "metadata", fmt.Sprintf("Metadata%d", metadataIndex)
 			if source.Generate {
 				name, local = "generateMetadata", fmt.Sprintf("GenerateMetadata%d", metadataIndex)
 			}
-			fmt.Fprintf(&imports, "import { %s as %s } from %s;\n", name, local, strconv.Quote(source.View))
+			spec.Metadata = append(spec.Metadata, view.Metadata{Import: view.Import{Path: source.View, Name: name, As: local}, Generate: source.Generate})
 		}
 		if len(metadata) > 0 {
 			needsMetadata = true
-			imports.WriteString("import { Metadata as RouteMetadata } from './metadata.tsx';\n")
-		}
-		export := "Page"
-		if routes[index].NotFoundPage {
-			export = "NotFound"
-		}
-		if err := writeImport(&imports, filepath.Join(routeRoot, filepath.FromSlash(routes[index].View)), export, "RoutePage"); err != nil {
-			return err
 		}
 		for wrapperIndex, wrapper := range wrappers {
 			name := "Layout"
 			if wrapper.Template {
 				name = "Template"
 			}
-			if err := writeImport(&imports, wrapper.Path, name, fmt.Sprintf("%s%d", name, wrapperIndex)); err != nil {
+			imported, err := sourceImport(wrapper.Path, name, fmt.Sprintf("%s%d", name, wrapperIndex))
+			if err != nil {
 				return err
 			}
+			key := strings.TrimPrefix(filepath.ToSlash(wrapper.Path), filepath.ToSlash(routeRoot)+"/")
+			spec.Wrappers = append(spec.Wrappers, view.Wrapper{Import: imported, Key: key, Template: wrapper.Template})
 		}
 		for errorIndex, errorView := range routes[index].ErrorViews {
-			if err := writeImport(&imports, errorView, "Error", fmt.Sprintf("ErrorPage%d", errorIndex)); err != nil {
+			imported, err := sourceImport(errorView, "Error", fmt.Sprintf("ErrorPage%d", errorIndex))
+			if err != nil {
 				return err
 			}
+			spec.Errors = append(spec.Errors, imported)
 		}
 		if routes[index].NotFoundView != "" {
-			if err := writeImport(&imports, routes[index].NotFoundView, "NotFound", "NotFound"); err != nil {
+			imported, err := sourceImport(routes[index].NotFoundView, "NotFound", "NotFound")
+			if err != nil {
 				return err
 			}
+			spec.NotFound = &imported
 		}
 		if routes[index].LoadingView != "" {
-			if err := writeImport(&imports, routes[index].LoadingView, "Loading", "RouteLoading"); err != nil {
+			imported, err := sourceImport(routes[index].LoadingView, "Loading", "RouteLoading")
+			if err != nil {
 				return err
 			}
+			spec.Loading = &imported
 		}
-		body := "<RoutePage {...props} />"
-		if routes[index].NotFoundPage {
-			body = "<RoutePage />"
+		output, err := viewLayer.ViewModule(spec)
+		if err != nil {
+			return err
 		}
-		if len(routes[index].ErrorViews) > 0 {
-			imports.WriteString("import { refresh } from 'virtual:bifrost/navigation';\n")
-		}
-		for errorIndex := range routes[index].ErrorViews {
-			body = fmt.Sprintf("props.__bifrostError && props.__bifrostErrorLevel === %d ? <ErrorPage%d error={new Error(String(props.__bifrostError))} reset={() => void refresh()} /> : %s", errorIndex, errorIndex, body)
-		}
-		if routes[index].NotFoundView != "" {
-			body = "props.__bifrostNotFound ? <NotFound /> : " + body
-		}
-		wrap := func(content string) string {
-			wrapped := "<Fragment key={pageKey}>{" + content + "}</Fragment>"
-			for wrapperIndex := len(wrappers) - 1; wrapperIndex >= 0; wrapperIndex-- {
-				name := "Layout"
-				key := strconv.Quote(strings.TrimPrefix(filepath.ToSlash(wrappers[wrapperIndex].Path), filepath.ToSlash(routeRoot)+"/"))
-				if wrappers[wrapperIndex].Template {
-					name, key = "Template", "pageKey"
-				}
-				wrapped = fmt.Sprintf("<%s%d key={%s} params={props.params}>%s</%s%d>", name, wrapperIndex, key, wrapped, name, wrapperIndex)
-			}
-			return "<RouteProvider pathname={props.pathname} params={props.params} searchParams={props.searchParams}>" + wrapped + "</RouteProvider>"
-		}
-		head := ""
-		switch {
-		case metadataUsesProps(metadata):
-			head = "export async function renderHead(props: Record<string, unknown>) {\n  return <RouteMetadata values={[" + metadataValues(metadata) + "]} />;\n}\n"
-		case len(metadata) > 0:
-			head = "export function Head() {\n  return <RouteMetadata values={[" + metadataValues(metadata) + "]} />;\n}\n"
-		case !routes[index].NotFoundPage:
-			head = "export * from " + strconv.Quote(pageView) + ";\n"
-		}
-		source := imports.String() + head + "export function renderPage(props: Record<string, unknown>, pageKey?: string) {\n  \"use no memo\";\n  return " + wrap(body) + ";\n}\nexport function Page(props: Record<string, unknown>) {\n  return renderPage(props);\n}\n"
-		if routes[index].LoadingView != "" {
-			source += "export function renderPending(props: Record<string, unknown>, pageKey?: string) {\n  \"use no memo\";\n  return " + wrap("<RouteLoading />") + ";\n}\n"
-		}
-		name := fmt.Sprintf("page-%d.tsx", index)
-		if err := os.WriteFile(filepath.Join(views, name), []byte(source), 0o644); err != nil {
+		name := fmt.Sprintf("page-%d%s", index, viewLayer.Extension())
+		if err := os.WriteFile(filepath.Join(views, name), []byte(output.Main), 0o644); err != nil {
 			return err
 		}
 		routes[index].View = ".bifrost/views/" + name
+		if output.Pending != "" {
+			pendingName := fmt.Sprintf("page-%d-pending%s", index, viewLayer.Extension())
+			if err := os.WriteFile(filepath.Join(views, pendingName), []byte(output.Pending), 0o644); err != nil {
+				return err
+			}
+			navName := fmt.Sprintf("page-%d-nav.ts", index)
+			nav := "export { default } from " + strconv.Quote("./"+name) + ";\nexport { default as renderPending } from " + strconv.Quote("./"+pendingName) + ";\n"
+			if err := os.WriteFile(filepath.Join(views, navName), []byte(nav), 0o644); err != nil {
+				return err
+			}
+			routes[index].View = ".bifrost/views/" + navName
+		}
 	}
 	if needsMetadata {
-		if err := os.WriteFile(filepath.Join(views, "metadata.tsx"), []byte(metadataModuleSource), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(views, viewStyles.Metadata), []byte(viewLayer.MetadataModule()), 0o644); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func metadataValues(sources []metadataSource) string {
-	values := make([]string, 0, len(sources))
-	for index, source := range sources {
-		if source.Generate {
-			values = append(values, fmt.Sprintf("await GenerateMetadata%d(props)", index))
-			continue
-		}
-		values = append(values, fmt.Sprintf("Metadata%d", index))
+func sourceImport(filePath, name, local string) (view.Import, error) {
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return view.Import{}, err
 	}
-	return strings.Join(values, ", ")
+	defaultExport := defaultExportPattern.Match(data) || (viewLayer.DefaultExports() && strings.HasSuffix(filePath, viewLayer.Extension()))
+	return view.Import{Path: filePath, Name: name, As: local, Default: defaultExport}, nil
 }
 
 func metadataUsesProps(sources []metadataSource) bool {
@@ -614,93 +611,6 @@ var metadataExportPattern = regexp.MustCompile(`(?m)^\s*export\s+(?:const|let|va
 
 var generateMetadataExportPattern = regexp.MustCompile(`(?m)^\s*export\s+(?:async\s+)?(?:function|const|let|var)\s+generateMetadata\b`)
 
-const metadataModuleSource = `import type { ReactNode } from 'react';
-
-type Dict = Record<string, unknown>;
-
-const metadataKeys = ['title', 'description', 'keywords', 'alternates', 'robots', 'openGraph'];
-const alternatesKeys = ['canonical'];
-const robotsKeys = ['index', 'follow'];
-const openGraphKeys = ['title', 'description', 'url', 'images'];
-
-function record(value: unknown, where: string, keys: string[]): Dict {
-	if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('bifrost: ' + where + ' must be an object');
-	const result = value as Dict;
-	for (const key of Object.keys(result)) {
-		if (result[key] === undefined) continue;
-		if (!keys.includes(key)) throw new Error('bifrost: unsupported ' + where + ' key "' + key + '"; supported keys: ' + keys.join(', '));
-	}
-	return result;
-}
-
-function text(value: unknown, where: string): string {
-	if (typeof value !== 'string') throw new Error('bifrost: ' + where + ' must be a string');
-	return value;
-}
-
-function flag(value: unknown, where: string): boolean {
-	if (typeof value !== 'boolean') throw new Error('bifrost: ' + where + ' must be a boolean');
-	return value;
-}
-
-function list(value: unknown, where: string): string[] {
-	if (typeof value === 'string') return [value];
-	if (Array.isArray(value) && value.every(item => typeof item === 'string')) return value as string[];
-	throw new Error('bifrost: ' + where + ' must be a string or an array of strings');
-}
-
-function merge(values: unknown[]): Dict {
-	const merged: Dict = {};
-	for (const value of values) {
-		if (value === undefined) continue;
-		const source = record(value, 'metadata', metadataKeys);
-		for (const key of Object.keys(source)) {
-			if (source[key] !== undefined) merged[key] = source[key];
-		}
-	}
-	return merged;
-}
-
-export function Metadata({ values }: { values: unknown[] }) {
-	const data = merge(values);
-	const tags: ReactNode[] = [];
-	if (data.title !== undefined) tags.push(<title key="title">{text(data.title, 'metadata.title')}</title>);
-	if (data.description !== undefined) tags.push(<meta key="description" name="description" content={text(data.description, 'metadata.description')} />);
-	if (data.keywords !== undefined) tags.push(<meta key="keywords" name="keywords" content={list(data.keywords, 'metadata.keywords').join(', ')} />);
-	if (data.alternates !== undefined) {
-		const alternates = record(data.alternates, 'metadata.alternates', alternatesKeys);
-		if (alternates.canonical !== undefined) tags.push(<link key="canonical" rel="canonical" href={text(alternates.canonical, 'metadata.alternates.canonical')} />);
-	}
-	if (data.robots !== undefined) {
-		const robots = record(data.robots, 'metadata.robots', robotsKeys);
-		const index = robots.index === undefined ? true : flag(robots.index, 'metadata.robots.index');
-		const follow = robots.follow === undefined ? true : flag(robots.follow, 'metadata.robots.follow');
-		tags.push(<meta key="robots" name="robots" content={(index ? 'index' : 'noindex') + ',' + (follow ? 'follow' : 'nofollow')} />);
-	}
-	if (data.openGraph !== undefined) {
-		const openGraph = record(data.openGraph, 'metadata.openGraph', openGraphKeys);
-		if (openGraph.title !== undefined) tags.push(<meta key="og:title" property="og:title" content={text(openGraph.title, 'metadata.openGraph.title')} />);
-		if (openGraph.description !== undefined) tags.push(<meta key="og:description" property="og:description" content={text(openGraph.description, 'metadata.openGraph.description')} />);
-		if (openGraph.url !== undefined) tags.push(<meta key="og:url" property="og:url" content={text(openGraph.url, 'metadata.openGraph.url')} />);
-		if (openGraph.images !== undefined) list(openGraph.images, 'metadata.openGraph.images').forEach((image, index) => tags.push(<meta key={'og:image:' + index} property="og:image" content={image} />));
-	}
-	return <>{tags}</>;
-}
-`
-
-func writeImport(imports *strings.Builder, filePath, name, local string) error {
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		return err
-	}
-	if defaultExportPattern.Match(data) {
-		fmt.Fprintf(imports, "import %s from %s;\n", local, strconv.Quote(filePath))
-		return nil
-	}
-	fmt.Fprintf(imports, "import { %s as %s } from %s;\n", name, local, strconv.Quote(filePath))
-	return nil
-}
-
 func hasHeadExport(filePath string) bool {
 	data, err := os.ReadFile(filePath)
 	return err == nil && headExportPattern.Match(data)
@@ -708,7 +618,7 @@ func hasHeadExport(filePath string) bool {
 
 func isRouteView(name string) bool {
 	switch name {
-	case "layout.tsx", "template.tsx", "error.tsx", "not-found.tsx", "loading.tsx":
+	case viewStyles.Layout, viewStyles.Template, viewStyles.Error, viewStyles.NotFound, viewStyles.Loading:
 		return true
 	}
 	return false
@@ -741,10 +651,10 @@ func metadataSources(views []string) ([]metadataSource, error) {
 func inheritedWrappers(root, directory string) []viewWrapper {
 	var wrappers []viewWrapper
 	appendDirectory := func(current string) {
-		for _, name := range []string{"layout.tsx", "template.tsx"} {
+		for _, name := range []string{viewStyles.Layout, viewStyles.Template} {
 			path := filepath.Join(root, current, name)
 			if fileExists(path) {
-				wrappers = append(wrappers, viewWrapper{Path: path, Template: name == "template.tsx"})
+				wrappers = append(wrappers, viewWrapper{Path: path, Template: name == viewStyles.Template})
 			}
 		}
 	}
@@ -802,7 +712,7 @@ func privateDirectory(directory string) error {
 		if walkErr != nil || offender != "" {
 			return walkErr
 		}
-		if !entry.IsDir() && (entry.Name() == "page.tsx" || entry.Name() == "route.go") {
+		if !entry.IsDir() && (entry.Name() == viewStyles.Page || entry.Name() == "route.go") {
 			offender = filePath
 		}
 		return nil
@@ -1108,7 +1018,7 @@ func directoryContains(parent, child string) bool {
 }
 
 func writeAppRouterMain(root, generated string, routes []appRoute, goDirs []goDir, renderConcurrency, renderQueue int, commandsImport string) error {
-	renderConfig := "Assets: bifrostAssets, "
+	renderConfig := "Assets: bifrostAssets, Framework: " + strconv.Quote(viewLayer.Name()) + ", "
 	if renderConcurrency > 0 {
 		renderConfig += "RenderConcurrency: " + strconv.Itoa(renderConcurrency) + ", "
 	}

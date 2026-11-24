@@ -1,5 +1,5 @@
 import { createServer, type ModuleNode, type Plugin } from "vite";
-import { readFileSync, readdirSync, watch } from "node:fs";
+import { existsSync, readFileSync, readdirSync, watch } from "node:fs";
 import path from "node:path";
 
 const socket = process.env.BIFROST_SOCKET;
@@ -50,7 +50,11 @@ function bifrostRoutesPlugin(): Plugin {
     name: "bifrost:routes",
     resolveId(source) {
       if (source === "virtual:bifrost/navigation" && devEntries) {
-        return path.join(devEntries, "navigation-api.ts");
+        for (const extension of [".ts", ".tsx", ".svelte"]) {
+          const file = path.join(devEntries, "navigation-api" + extension);
+          if (existsSync(file)) return file;
+        }
+        throw new Error("bifrost: missing navigation-api module");
       }
       return source === id ? resolved : null;
     },

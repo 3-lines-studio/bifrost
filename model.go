@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/3-lines-studio/bifrost/internal/protocol"
+	viewlayer "github.com/3-lines-studio/bifrost/internal/view"
 )
 
 // Config is the complete input to New. Its slices are copied during app
@@ -24,6 +25,7 @@ type Config struct {
 	// SourceRoot is the directory against which frontend view paths resolve. An
 	// empty value means the current directory.
 	SourceRoot string
+	Framework  string
 	Routes     []Route
 	AppPlugins []AppPlugin
 
@@ -109,11 +111,15 @@ func newApp(config Config) (*App, error) {
 		return nil, fmt.Errorf("bifrost: resolve source root: %w", err)
 	}
 
-	normalizedRoutes, err := validateRoutes(absRoot, routes)
+	framework, err := viewlayer.For(config.Framework)
 	if err != nil {
 		return nil, err
 	}
-	spec, specHash, err := makeBuildSpec(normalizedRoutes)
+	normalizedRoutes, err := validateRoutes(absRoot, framework, routes)
+	if err != nil {
+		return nil, err
+	}
+	spec, specHash, err := makeBuildSpec(config.Framework, normalizedRoutes)
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +183,7 @@ func cloneHooks(src registeredHooks) registeredHooks {
 	}
 }
 
-func validateRoutes(sourceRoot string, routes []Route) ([]Route, error) {
+func validateRoutes(sourceRoot string, framework viewlayer.Framework, routes []Route) ([]Route, error) {
 	normalized := make([]Route, len(routes))
 	seen := make(map[string]struct{}, len(routes))
 
@@ -193,7 +199,7 @@ func validateRoutes(sourceRoot string, routes []Route) ([]Route, error) {
 		}
 		seen[route.pattern] = struct{}{}
 
-		view, err := normalizeView(sourceRoot, route.view)
+		view, err := normalizeView(sourceRoot, framework, route.view)
 		if err != nil {
 			return nil, fmt.Errorf("bifrost: route %q: %w", route.pattern, err)
 		}
@@ -249,7 +255,7 @@ func validateMuxConflicts(routes []Route) (err error) {
 	return nil
 }
 
-func normalizeView(sourceRoot, view string) (string, error) {
+func normalizeView(sourceRoot string, framework viewlayer.Framework, view string) (string, error) {
 	if view == "" {
 		return "", errors.New("view path is empty")
 	}
@@ -264,10 +270,9 @@ func normalizeView(sourceRoot, view string) (string, error) {
 	}
 
 	clean := path.Clean(view)
-	switch strings.ToLower(path.Ext(clean)) {
-	case ".tsx", ".jsx", ".ts", ".js":
-	default:
-		return "", fmt.Errorf("view path %q must use .tsx, .jsx, .ts, or .js", view)
+	extensions := framework.ViewExtensions()
+	if !slices.Contains(extensions, strings.ToLower(path.Ext(clean))) {
+		return "", fmt.Errorf("view path %q must use %s", view, strings.Join(extensions, ", "))
 	}
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
 		return "", fmt.Errorf("view path %q escapes the source root", view)
@@ -285,10 +290,11 @@ func patternIsDynamic(pattern string) bool {
 	return strings.Contains(strings.ReplaceAll(pattern, "{$}", ""), "{")
 }
 
-func makeBuildSpec(routes []Route) (protocol.Spec, string, error) {
+func makeBuildSpec(framework string, routes []Route) (protocol.Spec, string, error) {
 	spec := protocol.Spec{
-		Schema: protocol.Schema,
-		Routes: make([]protocol.RouteSpec, len(routes)),
+		Schema:    protocol.Schema,
+		Framework: framework,
+		Routes:    make([]protocol.RouteSpec, len(routes)),
 	}
 	for i, route := range routes {
 		spec.Routes[i] = protocol.RouteSpec{

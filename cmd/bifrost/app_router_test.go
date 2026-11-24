@@ -716,7 +716,7 @@ func TestGeneratedMainSetsRenderConcurrency(t *testing.T) {
 	if err := writeAppRouterMain(root, generated, nil, nil, 4, 0, ""); err != nil {
 		t.Fatal(err)
 	}
-	if text := read(); !strings.Contains(text, "Assets: bifrostAssets, RenderConcurrency: 4, Routes:") {
+	if text := read(); !strings.Contains(text, `Assets: bifrostAssets, Framework: "react", RenderConcurrency: 4, Routes:`) {
 		t.Fatalf("generated main does not set the render concurrency:\n%s", text)
 	}
 
@@ -807,7 +807,7 @@ func TestGeneratedMainSetsRenderQueue(t *testing.T) {
 	if err := writeAppRouterMain(root, generated, nil, nil, 0, 512, ""); err != nil {
 		t.Fatal(err)
 	}
-	if text := read(); !strings.Contains(text, "Assets: bifrostAssets, RenderQueue: 512, Routes:") {
+	if text := read(); !strings.Contains(text, `Assets: bifrostAssets, Framework: "react", RenderQueue: 512, Routes:`) {
 		t.Fatalf("generated main does not set the render queue:\n%s", text)
 	}
 
@@ -1148,5 +1148,77 @@ func TestPrepareAppRouterAppRejectsEmptyTrees(t *testing.T) {
 	}
 	if _, err := prepareAppRouter(context.Background(), projectRoot, appRoot, 0, 0); err == nil {
 		t.Fatal("an empty route root was accepted")
+	}
+}
+
+func TestInitSupportsSolidAndSvelteFrameworks(t *testing.T) {
+	for _, tc := range []struct {
+		framework string
+		files     []string
+		pkgMatch  string
+	}{
+		{
+			framework: "solid",
+			files:     []string{"app/layout.tsx", "app/page.tsx", "app/page.go", "vite.config.ts", "package.json"},
+			pkgMatch:  `"solid-js"`,
+		},
+		{
+			framework: "svelte",
+			files:     []string{"app/layout.svelte", "app/page.svelte", "app/page.go", "vite.config.ts", "svelte.config.js", "package.json"},
+			pkgMatch:  `"svelte"`,
+		},
+	} {
+		dir := filepath.Join(t.TempDir(), tc.framework+"-app")
+		if err := runInit([]string{"--no-install", "--framework", tc.framework, dir}); err != nil {
+			t.Fatalf("init %s: %v", tc.framework, err)
+		}
+		for _, rel := range tc.files {
+			if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(rel))); err != nil {
+				t.Fatalf("init %s missing %s: %v", tc.framework, rel, err)
+			}
+		}
+		pkg, err := os.ReadFile(filepath.Join(dir, "package.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(pkg), tc.pkgMatch) {
+			t.Fatalf("init %s package.json missing %s:\n%s", tc.framework, tc.pkgMatch, pkg)
+		}
+	}
+
+	if err := runInit([]string{"--no-install", "--classic", "--framework", "solid", filepath.Join(t.TempDir(), "classic-solid")}); err == nil {
+		t.Fatal("expected error for --classic with non-react framework")
+	}
+}
+
+func TestAppRouterPreparesSvelteApp(t *testing.T) {
+	t.Cleanup(func() { useFramework(t.TempDir()) })
+	dir := filepath.Join(t.TempDir(), "svelte-app")
+	if err := runInit([]string{"--no-install", "--framework", "svelte", dir}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "app", "page.go")); err != nil {
+		t.Fatal(err)
+	}
+	projectRoot, routeRoot, ok, err := appRouterRoots(".", dir)
+	if err != nil || !ok {
+		t.Fatalf("appRouterRoots(svelte) = %q, %q, %t, %v", projectRoot, routeRoot, ok, err)
+	}
+	app, err := prepareAppRouter(context.Background(), projectRoot, routeRoot, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainSrc, err := os.ReadFile(filepath.Join(app.WorkDir, "main.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(mainSrc), `Framework: "svelte"`) {
+		t.Fatalf("generated main missing svelte framework:\n%s", mainSrc)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".bifrost", "views", "page-0.svelte")); err != nil {
+		t.Fatalf("missing generated svelte view: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".bifrost", "views", "metadata.ts")); err != nil {
+		t.Fatalf("missing generated svelte metadata module: %v", err)
 	}
 }

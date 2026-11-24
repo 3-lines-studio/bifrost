@@ -18,6 +18,7 @@ import (
 
 	"github.com/3-lines-studio/bifrost/internal/dochtml"
 	"github.com/3-lines-studio/bifrost/internal/protocol"
+	viewlayer "github.com/3-lines-studio/bifrost/internal/view"
 )
 
 type compiledManifest struct {
@@ -55,6 +56,10 @@ func ensureJSONEOF(decoder *json.Decoder) error {
 }
 
 func validateManifest(assets fs.FS, spec protocol.Spec, specHash string, manifest protocol.Manifest) (*compiledManifest, error) {
+	framework, err := viewlayer.For(spec.Framework)
+	if err != nil {
+		return nil, err
+	}
 	if assets == nil {
 		return nil, errors.New("bifrost: nil asset filesystem")
 	}
@@ -67,14 +72,17 @@ func validateManifest(assets fs.FS, spec protocol.Spec, specHash string, manifes
 	if manifest.SpecHash != specHash {
 		return nil, fmt.Errorf("bifrost: stale manifest: spec hash %q does not match app %q", manifest.SpecHash, specHash)
 	}
-	if manifest.Toolchain.Bifrost == "" || manifest.Toolchain.Bun == "" || manifest.Toolchain.Vite == "" || manifest.Toolchain.React == "" {
+	if manifest.Toolchain.Bifrost == "" || manifest.Toolchain.Bun == "" || manifest.Toolchain.Vite == "" || manifest.Toolchain.View == "" || manifest.Toolchain.ViewVersion == "" {
 		return nil, errors.New("bifrost: manifest toolchain is incomplete")
 	}
 	if !supportedMajorVersion(manifest.Toolchain.Vite, 8) {
 		return nil, fmt.Errorf("bifrost: unsupported Vite version %q; Bifrost requires Vite 8", manifest.Toolchain.Vite)
 	}
-	if !supportedReactVersion(manifest.Toolchain.React) {
-		return nil, fmt.Errorf("bifrost: unsupported React version %q; V1 requires React 19", manifest.Toolchain.React)
+	if manifest.Toolchain.View != framework.Name() {
+		return nil, fmt.Errorf("bifrost: manifest was built for %q, this app requires %q", manifest.Toolchain.View, framework.Name())
+	}
+	if !framework.SupportedVersion(manifest.Toolchain.ViewVersion) {
+		return nil, fmt.Errorf("bifrost: unsupported %s version %q", manifest.Toolchain.View, manifest.Toolchain.ViewVersion)
 	}
 
 	views := make(map[string]protocol.BuiltView, len(manifest.Views))
@@ -255,14 +263,6 @@ func supportedMajorVersion(version string, major int) bool {
 	version = strings.TrimSpace(version)
 	prefix := fmt.Sprintf("%d", major)
 	return version == prefix || strings.HasPrefix(version, prefix+".")
-}
-
-func supportedReactVersion(version string) bool {
-	version = strings.TrimSpace(version)
-	for len(version) > 0 && (version[0] < '0' || version[0] > '9') {
-		version = version[1:]
-	}
-	return version == "19" || strings.HasPrefix(version, "19.")
 }
 
 func validateBuiltView(view protocol.BuiltView) error {

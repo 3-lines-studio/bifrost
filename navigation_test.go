@@ -135,11 +135,11 @@ func TestNavigationDeclarationIsImmutableAndChangesSpec(t *testing.T) {
 	if original.navigation || !enabled.navigation || !enabled.WithNavigation().navigation {
 		t.Fatal("navigation declaration is not immutable and idempotent")
 	}
-	_, originalHash, err := makeBuildSpec([]Route{original})
+	_, originalHash, err := makeBuildSpec("", []Route{original})
 	if err != nil {
 		t.Fatal(err)
 	}
-	spec, enabledHash, err := makeBuildSpec([]Route{enabled})
+	spec, enabledHash, err := makeBuildSpec("", []Route{enabled})
 	if err != nil {
 		t.Fatal(err)
 	}

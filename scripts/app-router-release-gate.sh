@@ -341,4 +341,8 @@ if [[ "${BIFROST_EMPTY_GOMODCACHE:-}" = 1 ]]; then
   GOMODCACHE="$empty" "$cli" build "$pure" >/dev/null 2>&1
 fi
 
+for framework in react solid svelte; do
+  bash "$root/scripts/view-layer-smoke.sh" "$framework"
+done
+
 echo "App Router release gate passed"

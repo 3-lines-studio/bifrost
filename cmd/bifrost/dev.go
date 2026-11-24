@@ -48,6 +48,7 @@ func runDev(args []string) error {
 	if err != nil {
 		return err
 	}
+	useFramework(projectRoot)
 	if isAppRouter {
 		app, err := prepareAppRouter(context.Background(), projectRoot, routeRoot, 0, 0)
 		if err != nil {

@@ -36,7 +36,7 @@ go tool bifrost routes .
 go tool bifrost version
 ```
 
-`init` scaffolds the App Router, resolves the module with `go get -tool`, and runs `bun install` (`--no-install` skips both); `--classic` scaffolds the classic router instead. The tool directive makes `go tool bifrost` runnable offline from the module graph.
+`init` scaffolds the App Router, resolves the module with `go get -tool`, and runs `bun install` (`--no-install` skips both). Pass `--framework react|solid|svelte` to choose the view layer (defaults to `react`; `--classic` scaffolds the classic React router instead). The tool directive makes `go tool bifrost` runnable offline from the module graph.
 
 Flags precede the package path. `build` accepts `--sourcemaps`, `--static-workers`, `--output`, `--embed-bun`, `--vite-config`, and `--render-concurrency` and `--render-queue` (the App Router takes its renderer worker count and its queue depth here). `dev` accepts `--poll`, `--vite-port` (zero picks a free port), and `--vite-config`. `routes` prints the route table (views, API handlers, and middleware) without building the app (`-C` and `--vite-config`).
 

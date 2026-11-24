@@ -2,11 +2,12 @@ package protocol
 
 import "encoding/json"
 
-const Schema uint32 = 4
+const Schema uint32 = 5
 
 type Spec struct {
-	Schema uint32      `json:"schema"`
-	Routes []RouteSpec `json:"routes"`
+	Schema    uint32      `json:"schema"`
+	Framework string      `json:"framework"`
+	Routes    []RouteSpec `json:"routes"`
 }
 
 type RouteSpec struct {
@@ -76,10 +77,11 @@ type PublicAsset struct {
 }
 
 type Toolchain struct {
-	Bifrost string `json:"bifrost"`
-	Bun     string `json:"bun"`
-	Vite    string `json:"vite"`
-	React   string `json:"react"`
+	Bifrost     string `json:"bifrost"`
+	Bun         string `json:"bun"`
+	Vite        string `json:"vite"`
+	View        string `json:"view"`
+	ViewVersion string `json:"viewVersion"`
 }
 
 type BuiltView struct {

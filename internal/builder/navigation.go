@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/3-lines-studio/bifrost/internal/view"
 )
 
 type clientRoute struct {
@@ -17,8 +19,9 @@ type clientRoute struct {
 	Rank   []int
 }
 
-func writeNavigation(sourceRoot, output string, plans []viewPlan, routes []clientRoute) error {
+func writeNavigation(sourceRoot, output string, plans []viewPlan, routes []clientRoute, fw view.Framework) error {
 	var modules strings.Builder
+	keys := make(map[string]string, len(plans))
 	for _, plan := range plans {
 		if !plan.Navigation {
 			continue
@@ -27,12 +30,14 @@ func writeNavigation(sourceRoot, output string, plans []viewPlan, routes []clien
 		if err != nil {
 			return err
 		}
-		modules.WriteString(strconv.Quote(plan.ID) + ": () => import(" + strconv.Quote(filepath.ToSlash(source)) + "),\n")
+		key := strconv.Itoa(len(keys))
+		keys[plan.ID] = key
+		modules.WriteString(strconv.Quote(key) + ": () => import(" + strconv.Quote(filepath.ToSlash(source)) + "),\n")
 	}
 	if modules.Len() == 0 {
 		return nil
 	}
-	if err := os.WriteFile(filepath.Join(output, "entries", "navigation-api.ts"), []byte(navigationAPI), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(output, "entries", fw.NavigationAPIFile()), []byte(fw.NavigationAPI()), 0o644); err != nil {
 		return err
 	}
 	var table strings.Builder
@@ -41,9 +46,10 @@ func writeNavigation(sourceRoot, output string, plans []viewPlan, routes []clien
 		for _, name := range route.Params {
 			params = append(params, strconv.Quote(name))
 		}
-		fmt.Fprintf(&table, "{ pattern: new RegExp(%s), params: [%s], id: %s },\n", strconv.Quote(route.Regexp), strings.Join(params, ", "), strconv.Quote(route.ID))
+		fmt.Fprintf(&table, "{ pattern: new RegExp(%s), params: [%s], id: %s },\n", strconv.Quote(route.Regexp), strings.Join(params, ", "), strconv.Quote(keys[route.ID]))
 	}
-	source := "const routes = [\n" + table.String() + "];\nconst modules = {\n" + modules.String() + "};\n" + navigationClient
+	client := strings.Replace(navigationClient, "./navigation-api", "./"+fw.NavigationAPIFile(), 1)
+	source := fw.NavigationRuntime() + "const routes = [\n" + table.String() + "];\nconst modules = {\n" + modules.String() + "};\n" + client
 	return os.WriteFile(filepath.Join(output, "entries", "navigation.tsx"), []byte(source), 0o644)
 }
 
@@ -133,9 +139,7 @@ func isIdentifier(value string) bool {
 	return value != ""
 }
 
-const navigationClient = `import { hydrateRoot } from "react-dom/client";
-import { flushSync } from "react-dom";
-import { setRouter } from "./navigation-api";
+const navigationClient = `import { setRouter } from "./navigation-api";
 
 function decode(value) {
   try {
@@ -187,13 +191,11 @@ export function start(page) {
   const props = JSON.parse(propsNode.textContent || "{}");
   let pending;
   let renderedURL = new URL(location.href);
-  const root = hydrateRoot(app, page.renderPage(props, renderedURL.pathname), {
-    onUncaughtError(error) {
-      console.error(error);
-      if (pending) {
-        location.replace(renderedURL.href);
-      }
-    },
+  const root = runtime.hydrate(app, page, props, renderedURL.pathname, error => {
+    console.error(error);
+    if (pending) {
+      location.replace(renderedURL.href);
+    }
   });
   let sequence = 0;
   let currentKey = history.state?.__bifrostKey || createKey();
@@ -274,7 +276,7 @@ export function start(page) {
             return;
           }
           if (typeof nextPending.renderPending === "function") {
-            flushSync(() => root.render(nextPending.renderPending({ params: route.params, pathname: url.pathname, searchParams: searchParamsOf(url) }, url.pathname)));
+            runtime.pending(root, nextPending, { params: route.params, pathname: url.pathname, searchParams: searchParamsOf(url) }, url.pathname);
           }
         }
       }
@@ -323,7 +325,7 @@ export function start(page) {
       });
       const preserveView = mode === "refresh" && destination.href === renderedURL.href;
       const scroll = [scrollX, scrollY];
-      const tree = next.renderPage(data.props, destination.pathname);
+      const tree = runtime.page(next, data.props, destination.pathname);
       if (mode !== "push") {
         currentKey = history.state?.__bifrostKey || createKey();
         history.replaceState({ ...history.state, __bifrostKey: currentKey }, "", destination);
@@ -363,7 +365,7 @@ export function start(page) {
         document.documentElement.removeAttribute("dir");
       }
       propsNode.textContent = JSON.stringify(data.props);
-      flushSync(() => root.render(tree));
+      runtime.render(root, tree);
       if (preserveView) {
         scrollTo(...scroll);
         return;
@@ -463,96 +465,5 @@ export function start(page) {
     }
     transition(url, "traverse", position);
   });
-}
-`
-
-const navigationAPI = `import { createContext, createElement, useContext } from "react";
-import type { AnchorHTMLAttributes, ReactNode } from "react";
-
-type Router = {
-  navigate(href: string): Promise<void>;
-  replace(href: string): Promise<void>;
-  refresh(): Promise<void>;
-};
-
-type Route = {
-  pathname: string;
-  params: Record<string, unknown>;
-  searchParams: Record<string, unknown>;
-};
-
-const route = createContext<Route>({ pathname: "", params: {}, searchParams: {} });
-
-let router: Router | undefined;
-
-export function setRouter(value: Router) {
-  router = value;
-}
-
-export async function navigate(href: string): Promise<void> {
-  if (!router) {
-    throw new Error("Bifrost navigation requires a mounted App Router app");
-  }
-  await router.navigate(href);
-}
-
-export async function replace(href: string): Promise<void> {
-  if (!router) {
-    throw new Error("Bifrost navigation requires a mounted App Router app");
-  }
-  await router.replace(href);
-}
-
-export async function refresh(): Promise<void> {
-  if (!router) {
-    throw new Error("Bifrost navigation requires a mounted App Router app");
-  }
-  await router.refresh();
-}
-
-export function RouteProvider({ pathname = "", params = {}, searchParams = {}, children }: {
-  pathname?: string;
-  params?: Record<string, unknown>;
-  searchParams?: Record<string, unknown>;
-  children?: ReactNode;
-}) {
-  return createElement(route.Provider, { value: { pathname, params, searchParams } }, children);
-}
-
-export function usePathname(): string {
-  return useContext(route).pathname;
-}
-
-export function useParams(): Record<string, unknown> {
-  return useContext(route).params;
-}
-
-export function useSearchParams(): URLSearchParams {
-  const { searchParams } = useContext(route);
-  const values = new URLSearchParams();
-  for (const [key, value] of Object.entries(searchParams)) {
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        values.append(key, String(item));
-      }
-      continue;
-    }
-    values.append(key, String(value));
-  }
-  return values;
-}
-
-export function useRouter() {
-  return {
-    push: (href: string) => navigate(href),
-    replace: (href: string) => replace(href),
-    refresh: () => refresh(),
-    back: () => history.back(),
-    forward: () => history.forward(),
-  };
-}
-
-export function Link({ href, children, ...rest }: { href: string } & AnchorHTMLAttributes<HTMLAnchorElement>) {
-  return createElement("a", { href, ...rest }, children);
 }
 `

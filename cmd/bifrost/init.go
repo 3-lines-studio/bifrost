@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/3-lines-studio/bifrost/internal/view"
 )
 
 var moduleCleaner = regexp.MustCompile(`[^a-zA-Z0-9._/-]+`)
@@ -17,12 +19,20 @@ func runInit(args []string) error {
 	flags := flag.NewFlagSet("init", flag.ContinueOnError)
 	noInstall := flags.Bool("no-install", false, "skip running go get, go mod tidy, and bun install after scaffolding")
 	classic := flags.Bool("classic", false, "scaffold the classic router instead of the App Router")
+	frameworkName := flags.String("framework", "react", "view framework: react, solid, or svelte")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	rest := flags.Args()
 	if len(rest) != 1 {
-		return fmt.Errorf("usage: bifrost init [--no-install] [--classic] <directory>")
+		return fmt.Errorf("usage: bifrost init [--no-install] [--classic] [--framework react|solid|svelte] <directory>")
+	}
+	framework, err := view.For(*frameworkName)
+	if err != nil {
+		return err
+	}
+	if *classic && framework.Name() != "react" {
+		return fmt.Errorf("bifrost: --classic supports only the react view layer")
 	}
 	directory, err := filepath.Abs(rest[0])
 	if err != nil {
@@ -42,7 +52,7 @@ func runInit(args []string) error {
 		".gitignore":                 ".bifrost/*\n!.bifrost/embed.placeholder\nnode_modules/\n",
 	}
 	if !*classic {
-		files = appRouterScaffold(module)
+		files = appRouterScaffold(module, framework)
 	}
 	for name := range files {
 		path := filepath.Join(directory, filepath.FromSlash(name))
@@ -89,7 +99,29 @@ func runScaffoldStep(directory string, args ...string) {
 	}
 }
 
-func appRouterScaffold(module string) map[string]string {
+func appRouterScaffold(module string, framework view.Framework) map[string]string {
+	files := reactAppRouterScaffold(module)
+	switch framework.Name() {
+	case "solid":
+		delete(files, "app/layout.tsx")
+		delete(files, "app/page.tsx")
+		files["package.json"] = solidScaffoldPackage
+		files["vite.config.ts"] = solidScaffoldVite
+		files["app/layout.tsx"] = solidScaffoldLayout
+		files["app/page.tsx"] = solidScaffoldPage
+	case "svelte":
+		delete(files, "app/layout.tsx")
+		delete(files, "app/page.tsx")
+		files["package.json"] = svelteScaffoldPackage
+		files["vite.config.ts"] = svelteScaffoldVite
+		files["svelte.config.js"] = svelteScaffoldConfig
+		files["app/layout.svelte"] = svelteScaffoldLayout
+		files["app/page.svelte"] = svelteScaffoldPage
+	}
+	return files
+}
+
+func reactAppRouterScaffold(module string) map[string]string {
 	return map[string]string{
 		"go.mod": "module " + module + "\n\ngo 1.27.0\n",
 		"package.json": `{
@@ -196,3 +228,120 @@ node_modules/
 `,
 	}
 }
+
+const solidScaffoldPackage = `{
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@solidjs/web": "2.0.3",
+    "solid-js": "2.0.3"
+  },
+  "devDependencies": {
+    "@solidjs/vite-plugin": "3.0.1",
+    "@tailwindcss/vite": "4.3.3",
+    "tailwindcss": "4.3.3",
+    "vite": "8.2.1"
+  }
+}
+`
+
+const solidScaffoldVite = `import { defineConfig } from "vite";
+import solid from "@solidjs/vite-plugin";
+import tailwindcss from "@tailwindcss/vite";
+
+export default defineConfig({ plugins: [solid({ ssr: true }), tailwindcss()] });
+`
+
+const solidScaffoldLayout = `import type { JSX } from "solid-js";
+import "./style.css";
+
+export const metadata = {
+  title: "Bifrost",
+};
+
+export function Layout(props: { children?: JSX.Element }) {
+  return (
+    <div>
+      <header class="p-4">
+        <a href="/">Bifrost</a>
+      </header>
+      <main class="p-4">{props.children}</main>
+    </div>
+  );
+}
+`
+
+const solidScaffoldPage = `export default function Page(props: { name: string }) {
+  return (
+    <div>
+      <h1 class="text-2xl">Hello {props.name}</h1>
+      <p>
+        The App Router found this page at <code>app/page.tsx</code>, and <code>app/page.go</code> loads its props.
+      </p>
+    </div>
+  );
+}
+`
+
+const svelteScaffoldPackage = `{
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "svelte": "5.58.0"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "6.2.1",
+    "@tailwindcss/vite": "4.3.3",
+    "tailwindcss": "4.3.3",
+    "vite": "8.2.1"
+  }
+}
+`
+
+const svelteScaffoldVite = `import { defineConfig } from "vite";
+import { svelte } from "@sveltejs/vite-plugin-svelte";
+import tailwindcss from "@tailwindcss/vite";
+
+export default defineConfig({ plugins: [svelte(), tailwindcss()] });
+`
+
+const svelteScaffoldLayout = `<script module>
+  export const metadata = {
+    title: "Bifrost",
+  };
+</script>
+
+<script>
+  import "./style.css";
+
+  let { children } = $props();
+</script>
+
+<div>
+  <header class="p-4">
+    <a href="/">Bifrost</a>
+  </header>
+  <main class="p-4">{@render children?.()}</main>
+</div>
+`
+
+const svelteScaffoldPage = `<script>
+  let { name } = $props();
+</script>
+
+<div>
+  <h1 class="text-2xl">Hello {name}</h1>
+  <p>
+    The App Router found this page at <code>app/page.svelte</code>, and <code>app/page.go</code> loads its props.
+  </p>
+</div>
+`
+
+const svelteScaffoldConfig = `export default {
+  compilerOptions: {
+    experimental: {
+      async: true,
+    },
+  },
+};
+`

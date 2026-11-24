@@ -83,6 +83,7 @@ func runBuild(args []string) error {
 	if err != nil {
 		return err
 	}
+	useFramework(projectRoot)
 	if isAppRouter {
 		prepared, err := prepareAppRouter(context.Background(), projectRoot, routeRoot, *renderConcurrency, *renderQueue)
 		if err != nil {

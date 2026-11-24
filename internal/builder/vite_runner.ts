@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { createBuilder, type Plugin } from "vite";
 
@@ -51,7 +52,11 @@ function bifrostRoutes(routes: RouteSpec[]): Plugin {
     name: "bifrost:routes",
     resolveId(source) {
       if (source === "virtual:bifrost/navigation") {
-        return path.join(import.meta.dirname, "navigation-api.ts");
+        for (const extension of [".ts", ".tsx", ".svelte"]) {
+          const file = path.join(import.meta.dirname, "navigation-api" + extension);
+          if (existsSync(file)) return file;
+        }
+        throw new Error("bifrost: missing navigation-api module");
       }
       return source === id ? resolved : null;
     },
@@ -72,6 +77,9 @@ function bifrostGuard(clientOutDir: string, serverOutDir?: string): Plugin {
       const ssr = Boolean(config.build.ssr);
       const expected = ssr ? serverOutDir : clientOutDir;
       if (!expected) {
+        if (ssr) {
+          return;
+        }
         throw new Error("Bifrost Vite SSR mode was changed by user configuration");
       }
       const environmentOutDir = config.environments?.[ssr ? "ssr" : "client"]?.build?.outDir;
@@ -124,6 +132,7 @@ const builder = await createBuilder({
     ...(request.server && Object.keys(request.server.entries).length > 0
       ? {
           ssr: {
+            consumer: "server",
             resolve: {
               noExternal: true,
             },
@@ -151,4 +160,9 @@ const builder = await createBuilder({
   },
 });
 
-await builder.buildApp();
+const targets = request.server && Object.keys(request.server.entries).length > 0 ? ["client", "ssr"] : ["client"];
+for (const name of targets) {
+  const environment = builder.environments[name];
+  if (!environment) continue;
+  await builder.build(environment);
+}

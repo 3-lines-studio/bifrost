@@ -28,6 +28,7 @@ func runRoutes(args []string) error {
 	if err != nil {
 		return err
 	}
+	useFramework(projectRoot)
 	var app *appRouter
 	if isAppRouter {
 		prepared, err := prepareAppRouter(ctx, projectRoot, routeRoot, 0, 0)

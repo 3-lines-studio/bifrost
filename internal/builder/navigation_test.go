@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/3-lines-studio/bifrost/internal/protocol"
+	"github.com/3-lines-studio/bifrost/internal/view"
 )
 
 func TestNavigationRouteTableMatchesClientPatterns(t *testing.T) {
@@ -28,11 +29,11 @@ func TestNavigationRouteTableMatchesClientPatterns(t *testing.T) {
 		{Pattern: "/docs/{rest...}", View: "c.tsx", Kind: "server", Navigation: true},
 		{Pattern: "GET /explicit", View: "d.tsx", Kind: "server", Navigation: true},
 	}}}
-	plans, _, client, err := planViews(describe, output, map[string][]string{"/posts/{slug}": {"post-id"}})
+	plans, _, client, err := planViews(describe, output, map[string][]string{"/posts/{slug}": {"post-id"}}, view.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writeEntries(root, output, plans, client, ""); err != nil {
+	if err := writeEntries(root, output, plans, client, "", view.Default()); err != nil {
 		t.Fatal(err)
 	}
 	router, err := os.ReadFile(filepath.Join(output, "entries", "navigation.tsx"))
@@ -77,14 +78,14 @@ func TestNavigationEntriesShareRouterAndLazyViews(t *testing.T) {
 		{Pattern: "/plain", View: "plain.tsx", Kind: "server"},
 		{Pattern: "/same-source", View: "a.tsx", Kind: "server"},
 	}}}
-	plans, routes, _, err := planViews(describe, output, nil)
+	plans, routes, _, err := planViews(describe, output, nil, view.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if routes["/a"] == routes["/same-source"] {
 		t.Fatal("navigation and document entries shared an ID")
 	}
-	if err := writeEntries(root, output, plans, nil, ""); err != nil {
+	if err := writeEntries(root, output, plans, nil, "", view.Default()); err != nil {
 		t.Fatal(err)
 	}
 	router, err := os.ReadFile(filepath.Join(output, "entries", "navigation.tsx"))
@@ -103,7 +104,7 @@ func TestNavigationEntriesShareRouterAndLazyViews(t *testing.T) {
 			t.Fatalf("navigation API lacks %q", expected)
 		}
 	}
-	if !strings.Contains(string(router), `import { setRouter } from "./navigation-api"`) {
+	if !strings.Contains(string(router), `import { setRouter } from "./navigation-api.ts"`) {
 		t.Fatal("router does not use the shared navigation API")
 	}
 	for _, plan := range plans {

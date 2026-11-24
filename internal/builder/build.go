@@ -28,6 +28,7 @@ import (
 	"github.com/3-lines-studio/bifrost/internal/dochtml"
 	"github.com/3-lines-studio/bifrost/internal/protocol"
 	"github.com/3-lines-studio/bifrost/internal/renderproc"
+	"github.com/3-lines-studio/bifrost/internal/view"
 )
 
 type Options struct {
@@ -150,11 +151,15 @@ func Build(ctx context.Context, options Options) error {
 	if options.Development && !options.ExternalDevelopment {
 		buildID = digest(strconv.FormatInt(time.Now().UnixNano(), 10))
 	}
-	plans, routeViews, client, err := planViews(describe, temporary, options.RouteParams)
+	fw, err := view.For(describe.Spec.Framework)
 	if err != nil {
 		return err
 	}
-	if err := writeEntries(describe.SourceRoot, temporary, plans, client, buildID); err != nil {
+	plans, routeViews, client, err := planViews(describe, temporary, options.RouteParams, fw)
+	if err != nil {
+		return err
+	}
+	if err := writeEntries(describe.SourceRoot, temporary, plans, client, buildID, fw); err != nil {
 		return err
 	}
 	if options.Development && !options.ExternalDevelopment {
@@ -203,7 +208,7 @@ func Build(ctx context.Context, options Options) error {
 	if staticWorkers <= 0 {
 		staticWorkers = 4
 	}
-	routes, err := buildRoutes(ctx, temporary, describe.Spec, generated.Pages, routeViews, views, buildRender, options.Development, staticWorkers, describe.Limits)
+	routes, err := buildRoutes(ctx, temporary, describe.Spec, generated.Pages, routeViews, views, buildRender, options.Development, staticWorkers, describe.Limits, fw)
 	if err != nil {
 		return err
 	}
@@ -246,9 +251,11 @@ func Build(ctx context.Context, options Options) error {
 		return err
 	}
 	bunVersion, _ := commandOutput(ctx, describe.SourceRoot, "bun", "--version")
-	viteVersion := readPackageVersion(describe.SourceRoot, "vite")
-	reactVersion := readPackageVersion(describe.SourceRoot, "react")
-	reactDOMVersion := readPackageVersion(describe.SourceRoot, "react-dom")
+	viteVersion := view.PackageVersion(describe.SourceRoot, "vite")
+	viewToolchain, err := fw.Toolchain(describe.SourceRoot)
+	if err != nil {
+		return err
+	}
 	bifrostVersion := options.Version
 	if bifrostVersion == "" {
 		bifrostVersion = "devel"
@@ -258,10 +265,11 @@ func Build(ctx context.Context, options Options) error {
 		SpecHash: describe.SpecHash,
 		BuildID:  buildID,
 		Toolchain: protocol.Toolchain{
-			Bifrost: bifrostVersion,
-			Bun:     strings.TrimSpace(bunVersion),
-			Vite:    viteVersion,
-			React:   reactVersion,
+			Bifrost:     bifrostVersion,
+			Bun:         strings.TrimSpace(bunVersion),
+			Vite:        viteVersion,
+			View:        viewToolchain.Name,
+			ViewVersion: viewToolchain.Version,
 		},
 		Runtime:     runtimeRef,
 		RuntimeKind: runtimeKind,
@@ -279,12 +287,6 @@ func Build(ctx context.Context, options Options) error {
 	}
 	if manifest.Toolchain.Vite == "" || !supportedViteVersion(manifest.Toolchain.Vite) {
 		return fmt.Errorf("bifrost: unsupported Vite version %q; Bifrost requires Vite 8", manifest.Toolchain.Vite)
-	}
-	if manifest.Toolchain.React == "" || reactDOMVersion == "" {
-		return errors.New("bifrost: cannot determine React and React DOM versions")
-	}
-	if majorMinorVersion(manifest.Toolchain.React) != majorMinorVersion(reactDOMVersion) {
-		return fmt.Errorf("bifrost: React %s and React DOM %s must use the same major.minor version", manifest.Toolchain.React, reactDOMVersion)
 	}
 	if manifest.BuildID == "" {
 		canonical, err := json.Marshal(manifest)
@@ -446,7 +448,7 @@ func waitForPhase(command *exec.Cmd, grace time.Duration) error {
 	return <-done
 }
 
-func planViews(describe protocol.DescribeResult, output string, routeParams map[string][]string) ([]viewPlan, map[string]string, []clientRoute, error) {
+func planViews(describe protocol.DescribeResult, output string, routeParams map[string][]string, fw view.Framework) ([]viewPlan, map[string]string, []clientRoute, error) {
 	byKey := make(map[string]viewPlan)
 	routeViews := make(map[string]string, len(describe.Spec.Routes))
 	navigationViews := make(map[string]string, len(describe.Spec.Routes))
@@ -460,9 +462,10 @@ func planViews(describe protocol.DescribeResult, output string, routeParams map[
 			key += "\x00navigation"
 		}
 		id := digest(key)
-		plan := viewPlan{Navigation: route.Navigation, ID: id, Source: route.View, Mode: mode, ClientFile: filepath.Join(output, "entries", id+"-client.tsx")}
+		clientName, serverName := fw.EntryFiles(id)
+		plan := viewPlan{Navigation: route.Navigation, ID: id, Source: route.View, Mode: mode, ClientFile: filepath.Join(output, "entries", clientName)}
 		if mode == "hydrate" {
-			plan.ServerFile = filepath.Join(output, "entries", id+"-server.tsx")
+			plan.ServerFile = filepath.Join(output, "entries", serverName)
 		}
 		byKey[id] = plan
 		routeViews[route.Pattern] = id
@@ -478,8 +481,8 @@ func planViews(describe protocol.DescribeResult, output string, routeParams map[
 	return plans, routeViews, clientRoutes(navigationViews, routeParams), nil
 }
 
-func writeEntries(sourceRoot, output string, plans []viewPlan, routes []clientRoute, buildID string) error {
-	if err := writeNavigation(sourceRoot, output, plans, routes); err != nil {
+func writeEntries(sourceRoot, output string, plans []viewPlan, routes []clientRoute, buildID string, fw view.Framework) error {
+	if err := writeNavigation(sourceRoot, output, plans, routes, fw); err != nil {
 		return err
 	}
 	for _, plan := range plans {
@@ -490,9 +493,9 @@ func writeEntries(sourceRoot, output string, plans []viewPlan, routes []clientRo
 		quoted := strconv.Quote(filepath.ToSlash(source))
 		var client string
 		if plan.Mode == "mount" {
-			client = "import React from 'react';\nimport { createRoot } from 'react-dom/client';\nimport { Page } from " + quoted + ";\nconst root=document.getElementById('app'); if(!root) throw new Error('missing #app'); createRoot(root).render(React.createElement(Page, {}));\n"
+			client = fw.MountEntry(quoted)
 		} else {
-			client = "import React from 'react';\nimport { hydrateRoot } from 'react-dom/client';\nimport { Page } from " + quoted + ";\nconst node=document.getElementById('__BIFROST_PROPS__'); const props=node?.textContent ? JSON.parse(node.textContent) : {}; const root=document.getElementById('app'); if(!root) throw new Error('missing #app'); hydrateRoot(root, React.createElement(Page, props));\n"
+			client = fw.HydrateEntry(quoted)
 		}
 		if plan.Navigation {
 			client = "import * as page from " + quoted + ";\nimport { start } from './navigation.tsx';\nstart(page);\n"
@@ -504,7 +507,7 @@ func writeEntries(sourceRoot, output string, plans []viewPlan, routes []clientRo
 			return err
 		}
 		if plan.ServerFile != "" {
-			server := "import React from 'react';\nimport { renderToReadableStream, renderToString } from 'react-dom/server';\nimport * as M from " + quoted + ";\nexport async function render(props, signal) { let renderError; const headElement = typeof M.renderHead === 'function' ? await M.renderHead(props) : typeof M.Head === 'function' ? React.createElement(M.Head, props) : null; const head = headElement ? renderToString(headElement) : ''; const source = await renderToReadableStream(React.createElement(M.Page, props), { signal, onError(error) { renderError = error instanceof Error ? error : new Error(String(error)); } }); const reader = source.getReader(); const body = new ReadableStream({ async pull(controller) { try { const result = await reader.read(); if (renderError) throw renderError; if (result.done) controller.close(); else controller.enqueue(result.value); } catch (error) { controller.error(error); } }, cancel(reason) { return reader.cancel(reason); } }); return { head, body }; }\n"
+			server := fw.ServerEntry(quoted)
 			if err := os.WriteFile(plan.ServerFile, []byte(server), 0o644); err != nil {
 				return err
 			}
@@ -890,14 +893,14 @@ func collectRefs(root, directory string) ([]protocol.FileRef, error) {
 	return refs, err
 }
 
-func buildRoutes(ctx context.Context, output string, spec protocol.Spec, generated []protocol.GeneratedPage, routeViews map[string]string, views []protocol.BuiltView, needsRender, development bool, staticWorkers int, limits protocol.RuntimeLimits) ([]protocol.BuiltRoute, error) {
+func buildRoutes(ctx context.Context, output string, spec protocol.Spec, generated []protocol.GeneratedPage, routeViews map[string]string, views []protocol.BuiltView, needsRender, development bool, staticWorkers int, limits protocol.RuntimeLimits, fw view.Framework) ([]protocol.BuiltRoute, error) {
 	pagesByPattern := make(map[string][]protocol.GeneratedPage)
 	for _, page := range generated {
 		pagesByPattern[page.Pattern] = append(pagesByPattern[page.Pattern], page)
 	}
 	viewMap := make(map[string]protocol.BuiltView, len(views))
-	for _, view := range views {
-		viewMap[view.ID] = view
+	for _, builtView := range views {
+		viewMap[builtView.ID] = builtView
 	}
 	var process *renderproc.Process
 	var err error
@@ -913,13 +916,13 @@ func buildRoutes(ctx context.Context, output string, spec protocol.Spec, generat
 	for _, route := range spec.Routes {
 		built := protocol.BuiltRoute{Pattern: route.Pattern, Kind: route.Kind, ViewID: routeViews[route.Pattern]}
 		if route.Kind == "static" {
-			view := viewMap[built.ViewID]
+			builtView := viewMap[built.ViewID]
 			var documents []protocol.Document
 			var err error
 			if development {
-				documents, err = writeDevelopmentStaticDocuments(output, view, pagesByPattern[route.Pattern])
+				documents, err = writeDevelopmentStaticDocuments(output, builtView, pagesByPattern[route.Pattern], fw)
 			} else {
-				documents, err = renderStaticPages(ctx, process, output, view, pagesByPattern[route.Pattern], staticWorkers, limits)
+				documents, err = renderStaticPages(ctx, process, output, builtView, pagesByPattern[route.Pattern], staticWorkers, limits, fw)
 			}
 			if err != nil {
 				return nil, err
@@ -931,10 +934,10 @@ func buildRoutes(ctx context.Context, output string, spec protocol.Spec, generat
 	return routes, nil
 }
 
-func writeDevelopmentStaticDocuments(output string, view protocol.BuiltView, pages []protocol.GeneratedPage) ([]protocol.Document, error) {
+func writeDevelopmentStaticDocuments(output string, builtView protocol.BuiltView, pages []protocol.GeneratedPage, fw view.Framework) ([]protocol.Document, error) {
 	documents := make([]protocol.Document, len(pages))
 	for index, page := range pages {
-		document, err := renderDocument(view.Client, page.Props, page.Document, nil, "")
+		document, err := renderDocument(builtView.Client, page.Props, page.Document, nil, "", fw)
 		if err != nil {
 			return nil, err
 		}
@@ -951,7 +954,7 @@ func writeDevelopmentStaticDocuments(output string, view protocol.BuiltView, pag
 	return documents, nil
 }
 
-func renderStaticPages(ctx context.Context, process *renderproc.Process, output string, view protocol.BuiltView, pages []protocol.GeneratedPage, workers int, limits protocol.RuntimeLimits) ([]protocol.Document, error) {
+func renderStaticPages(ctx context.Context, process *renderproc.Process, output string, builtView protocol.BuiltView, pages []protocol.GeneratedPage, workers int, limits protocol.RuntimeLimits, fw view.Framework) ([]protocol.Document, error) {
 	if len(pages) == 0 {
 		return nil, nil
 	}
@@ -967,7 +970,7 @@ func renderStaticPages(ctx context.Context, process *renderproc.Process, output 
 		for index := range jobs {
 			page := pages[index]
 			collector := &renderCollector{maxHead: limits.MaxHeadBytes, maxFrame: limits.MaxFrameBytes}
-			entry := filepath.Join(output, filepath.FromSlash(view.Server.Entry.Path))
+			entry := filepath.Join(output, filepath.FromSlash(builtView.Server.Entry.Path))
 			if err := process.Render(ctx, entry, page.Props, collector); err != nil {
 				errorMu.Lock()
 				if firstErr == nil {
@@ -977,7 +980,7 @@ func renderStaticPages(ctx context.Context, process *renderproc.Process, output 
 				errorMu.Unlock()
 				continue
 			}
-			document, err := renderDocument(view.Client, page.Props, page.Document, collector.head, collector.body.String())
+			document, err := renderDocument(builtView.Client, page.Props, page.Document, collector.head, collector.body.String(), fw)
 			if err != nil {
 				errorMu.Lock()
 				if firstErr == nil {
@@ -1058,8 +1061,8 @@ func (s *renderCollector) Body(body []byte) error {
 	return err
 }
 
-func renderDocument(assets protocol.AssetSet, props []byte, document protocol.DocumentAttributes, head []byte, body string) (string, error) {
-	shell, err := dochtml.NewShell(assets)
+func renderDocument(assets protocol.AssetSet, props []byte, document protocol.DocumentAttributes, head []byte, body string, fw view.Framework) (string, error) {
+	shell, err := dochtml.NewShell(assets, fw)
 	if err != nil {
 		return "", err
 	}
@@ -1198,64 +1201,4 @@ func supportedBunVersion(version string) bool {
 	major, majorErr := strconv.Atoi(parts[0])
 	minor, minorErr := strconv.Atoi(parts[1])
 	return majorErr == nil && minorErr == nil && major == 1 && minor >= 3
-}
-
-func majorMinorVersion(version string) string {
-	parts := strings.Split(version, ".")
-	if len(parts) < 2 {
-		return ""
-	}
-	return parts[0] + "." + parts[1]
-}
-
-func readPackageVersion(root, name string) string {
-	current, err := filepath.Abs(root)
-	if err != nil {
-		return ""
-	}
-	for {
-		if version := packageVersionFile(filepath.Join(current, "node_modules", filepath.FromSlash(name), "package.json")); version != "" {
-			return version
-		}
-		if version := declaredPackageVersion(filepath.Join(current, "package.json"), name); version != "" {
-			return version
-		}
-		parent := filepath.Dir(current)
-		if parent == current {
-			return ""
-		}
-		current = parent
-	}
-}
-
-func packageVersionFile(filePath string) string {
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		return ""
-	}
-	var installed struct {
-		Version string `json:"version"`
-	}
-	if json.Unmarshal(data, &installed) != nil {
-		return ""
-	}
-	return installed.Version
-}
-
-func declaredPackageVersion(filePath, name string) string {
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		return ""
-	}
-	var pkg struct {
-		Dependencies    map[string]string `json:"dependencies"`
-		DevDependencies map[string]string `json:"devDependencies"`
-	}
-	if json.Unmarshal(data, &pkg) != nil {
-		return ""
-	}
-	if version := pkg.Dependencies[name]; version != "" {
-		return version
-	}
-	return pkg.DevDependencies[name]
 }

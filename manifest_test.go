@@ -53,10 +53,11 @@ func validManifestFixture(t *testing.T) (fstest.MapFS, *App, protocol.Manifest) 
 		SpecHash: app.specHash,
 		BuildID:  digestString("build"),
 		Toolchain: protocol.Toolchain{
-			Bifrost: "1.1.0",
-			Bun:     "1-test",
-			Vite:    "8.2.1",
-			React:   "19.2.0",
+			Bifrost:     "1.1.0",
+			Bun:         "1-test",
+			Vite:        "8.2.1",
+			View:        "react",
+			ViewVersion: "19.2.0",
 		},
 		Runtime:     &runtime,
 		ClientFiles: []protocol.FileRef{serverClient, staticClient, clientEntry},
@@ -286,5 +287,20 @@ func TestManifestRejectsDuplicateEncoding(t *testing.T) {
 	}
 	if _, err := validateManifest(files, app.spec, app.specHash, manifest); err == nil {
 		t.Fatal("expected an error for a duplicate encoding")
+	}
+}
+
+func TestManifestRejectsFrameworkMismatchAndUnsupportedVersion(t *testing.T) {
+	files, app, manifest := validManifestFixture(t)
+	manifest.Toolchain.View = "svelte"
+	manifest.Toolchain.ViewVersion = "5.58.0"
+	if _, err := validateManifest(files, app.spec, app.specHash, manifest); err == nil {
+		t.Fatal("expected an error when manifest framework differs from app framework")
+	}
+
+	files, app, manifest = validManifestFixture(t)
+	manifest.Toolchain.ViewVersion = "18.3.1"
+	if _, err := validateManifest(files, app.spec, app.specHash, manifest); err == nil {
+		t.Fatal("expected an error for an unsupported view framework version")
 	}
 }
