@@ -38,6 +38,7 @@ type Metadata struct {
 type ViewOutput struct {
 	Main    string
 	Pending string
+	Ext     string
 }
 
 type Spec struct {
@@ -66,6 +67,7 @@ type Framework interface {
 	NavigationRuntime() string
 	NavigationAPI() string
 	NavigationAPIFile() string
+	NavigationFiles() map[string]string
 	ViewModule(spec Spec) (ViewOutput, error)
 	MetadataModule() string
 	Toolchain(dir string) (Toolchain, error)

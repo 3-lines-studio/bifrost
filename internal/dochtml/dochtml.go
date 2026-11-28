@@ -29,26 +29,50 @@ const (
 type Shell struct {
 	navigationBuild string
 	afterHead       string
-	suffix          string
+	entryURL        string
+	suffixBefore    string
+	suffixAfter     string
+}
+
+// NormalizeAssetBase validates and normalizes an optional external asset base
+// URL (such as https://cdn.example.com) used to prefix /_bifrost/dist/ URLs.
+func NormalizeAssetBase(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", nil
+	}
+	if !strings.HasPrefix(value, "https://") && !strings.HasPrefix(value, "http://") && !strings.HasPrefix(value, "/") {
+		return "", errors.New("bifrost: asset base must start with https://, http://, or /")
+	}
+	if strings.ContainsAny(value, " \t\r\n\"'<>?#") {
+		return "", errors.New("bifrost: asset base contains an invalid character")
+	}
+	return strings.TrimRight(value, "/"), nil
 }
 
 // NewShell builds the shell for the given client assets.
 func NewShell(assets protocol.AssetSet, fw view.Framework) (Shell, error) {
+	return NewShellWithBase(assets, fw, "")
+}
+
+// NewShellWithBase builds the shell for the given client assets using an
+// optional normalized external asset base (e.g. "https://cdn.example.com").
+func NewShellWithBase(assets protocol.AssetSet, fw view.Framework, assetBase string) (Shell, error) {
 	if assets.Entry.Path == "" {
 		return Shell{}, errors.New("bifrost: missing client entry")
 	}
 	var after strings.Builder
 	for _, style := range assets.Styles {
 		after.WriteString(`<link rel="stylesheet" href="`)
-		after.WriteString(html.EscapeString(FrontendAssetURL(style.Path)))
+		after.WriteString(html.EscapeString(FrontendAssetURLWithBase(style.Path, assetBase)))
 		after.WriteString(`">`)
 	}
 	for _, imported := range assets.Imports {
 		after.WriteString(`<link rel="modulepreload" fetchpriority="low" href="`)
-		after.WriteString(html.EscapeString(FrontendAssetURL(imported.Path)))
+		after.WriteString(html.EscapeString(FrontendAssetURLWithBase(imported.Path, assetBase)))
 		after.WriteString(`">`)
 	}
-	entryURL := FrontendAssetURL(assets.Entry.Path)
+	entryURL := FrontendAssetURLWithBase(assets.Entry.Path, assetBase)
 	if strings.HasPrefix(entryURL, DevPrefix) {
 		after.WriteString(fw.Preamble(DevPrefix))
 		after.WriteString(`<script type="module" src="` + html.EscapeString(DevPrefix+"@vite/client") + `"></script>`)
@@ -58,22 +82,30 @@ func NewShell(assets protocol.AssetSet, fw view.Framework) (Shell, error) {
 	after.WriteString(html.EscapeString(entryURL))
 	after.WriteString(`"></head><body><div id="app">`)
 
-	var suffix strings.Builder
-	suffix.WriteString(`</div><script id="__BIFROST_PROPS__" type="application/json">`)
-	suffix.WriteString("<!--BIFROST:PROPS-->")
-	suffix.WriteString(`</script><script type="module" src="`)
-	suffix.WriteString(html.EscapeString(entryURL))
-	suffix.WriteString(`"></script></body></html>`)
-
-	return Shell{afterHead: after.String(), suffix: suffix.String()}, nil
+	escapedEntry := html.EscapeString(entryURL)
+	return Shell{
+		afterHead:    after.String(),
+		entryURL:     escapedEntry,
+		suffixBefore: `</div><script id="__BIFROST_PROPS__" type="application/json">`,
+		suffixAfter:  `</script><script type="module" src="` + escapedEntry + `"></script></body></html>`,
+	}, nil
 }
 
 // FrontendAssetURL converts a build artifact path into a browser URL. Root-
 // relative URLs pass through for the proxied Vite development server, and
 // absolute URLs pass through for external development servers.
 func FrontendAssetURL(value string) string {
+	return FrontendAssetURLWithBase(value, "")
+}
+
+// FrontendAssetURLWithBase converts a build artifact path into a browser URL,
+// prepending assetBase when non-empty.
+func FrontendAssetURLWithBase(value, assetBase string) string {
 	if strings.HasPrefix(value, "/") || strings.HasPrefix(value, "http://") || strings.HasPrefix(value, "https://") {
 		return value
+	}
+	if assetBase != "" {
+		return assetBase + AssetPrefix + value
 	}
 	return AssetPrefix + value
 }
@@ -102,7 +134,7 @@ func Open(document protocol.DocumentAttributes) string {
 // head/body transition.
 func (s Shell) WritePreamble(w io.Writer, head []byte, document protocol.DocumentAttributes) error {
 	opening := defaultDocumentOpen
-	if document != (protocol.DocumentAttributes{Lang: "en"}) {
+	if document.Lang != "en" || document.Class != "" || document.Dir != "" {
 		opening = Open(document)
 	}
 	if _, err := io.WriteString(w, opening); err != nil {
@@ -123,23 +155,43 @@ func (s Shell) WritePreamble(w io.Writer, head []byte, document protocol.Documen
 			return err
 		}
 	}
-	_, err := io.WriteString(w, s.afterHead)
+	after := s.afterHead
+	if document.Nonce != "" && strings.Contains(after, "<script") {
+		after = strings.ReplaceAll(after, "<script", `<script nonce="`+html.EscapeString(document.Nonce)+`"`)
+	}
+	_, err := io.WriteString(w, after)
 	return err
 }
 
 // WriteSuffix writes the closing body and hydration scripts.
 func (s Shell) WriteSuffix(w io.Writer, props json.RawMessage) error {
-	before, after, ok := strings.Cut(s.suffix, "<!--BIFROST:PROPS-->")
-	if !ok {
+	return s.WriteSuffixWithNonce(w, props, "")
+}
+
+// WriteSuffixWithNonce writes the closing body and hydration scripts, adding a
+// CSP nonce attribute to emitted script tags when nonce is non-empty.
+func (s Shell) WriteSuffixWithNonce(w io.Writer, props json.RawMessage, nonce string) error {
+	if s.suffixBefore == "" || s.suffixAfter == "" {
 		return errors.New("bifrost: invalid document shell")
 	}
-	if _, err := io.WriteString(w, before); err != nil {
+	if nonce == "" {
+		if _, err := io.WriteString(w, s.suffixBefore); err != nil {
+			return err
+		}
+		if _, err := w.Write(props); err != nil {
+			return err
+		}
+		_, err := io.WriteString(w, s.suffixAfter)
+		return err
+	}
+	escapedNonce := html.EscapeString(nonce)
+	if _, err := io.WriteString(w, `</div><script nonce="`+escapedNonce+`" id="__BIFROST_PROPS__" type="application/json">`); err != nil {
 		return err
 	}
 	if _, err := w.Write(props); err != nil {
 		return err
 	}
-	_, err := io.WriteString(w, after)
+	_, err := io.WriteString(w, `</script><script nonce="`+escapedNonce+`" type="module" src="`+s.entryURL+`"></script></body></html>`)
 	return err
 }
 
@@ -153,7 +205,7 @@ func (s Shell) Render(w io.Writer, head, body []byte, props json.RawMessage, doc
 			return err
 		}
 	}
-	return s.WriteSuffix(w, props)
+	return s.WriteSuffixWithNonce(w, props, document.Nonce)
 }
 
 // ClientDocument assembles a mount-only document with empty props.

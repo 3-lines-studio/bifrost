@@ -48,7 +48,7 @@ func (React) HydrateEntry(source string) string {
 }
 
 func (React) ServerEntry(source string) string {
-	return "import React from 'react';\nimport { renderToReadableStream, renderToString } from 'react-dom/server';\nimport * as M from " + source + ";\nexport async function render(props, signal) { let renderError; const renderHead = Reflect.get(M, 'renderHead'); const Head = Reflect.get(M, 'Head'); const headElement = typeof renderHead === 'function' ? await renderHead(props) : typeof Head === 'function' ? React.createElement(Head, props) : null; const head = headElement ? renderToString(headElement) : ''; const source = await renderToReadableStream(React.createElement(M.Page, props), { signal, onError(error) { renderError = error instanceof Error ? error : new Error(String(error)); } }); const reader = source.getReader(); const body = new ReadableStream({ async pull(controller) { try { const result = await reader.read(); if (renderError) throw renderError; if (result.done) controller.close(); else controller.enqueue(result.value); } catch (error) { controller.error(error); } }, cancel(reason) { return reader.cancel(reason); } }); return { head, body }; }\n"
+	return "import React from 'react';\nimport { renderToReadableStream, renderToString } from 'react-dom/server';\nimport * as M from " + source + ";\nexport async function render(props, signal, options) { let renderError; const renderHead = Reflect.get(M, 'renderHead'); const Head = Reflect.get(M, 'Head'); const headElement = typeof renderHead === 'function' ? await renderHead(props) : typeof Head === 'function' ? React.createElement(Head, props) : null; const head = headElement ? renderToString(headElement) : ''; if (options?.headOnly) { const body = new ReadableStream({ start(controller) { controller.close(); } }); return { head, body }; } const source = await renderToReadableStream(React.createElement(M.Page, props), { signal, onError(error) { renderError = error instanceof Error ? error : new Error(String(error)); } }); const reader = source.getReader(); const body = new ReadableStream({ async pull(controller) { try { const result = await reader.read(); if (renderError) throw renderError; if (result.done) controller.close(); else controller.enqueue(result.value); } catch (error) { controller.error(error); } }, cancel(reason) { return reader.cancel(reason); } }); return { head, body }; }\n"
 }
 
 func (React) NavigationRuntime() string {
@@ -73,8 +73,8 @@ const runtime = {
 }
 
 func (React) NavigationAPI() string {
-	return `import { createContext, createElement, useContext } from "react";
-import type { AnchorHTMLAttributes, ReactNode } from "react";
+	return `import { Component, createContext, createElement, useContext } from "react";
+import type { AnchorHTMLAttributes, FormEvent, FormHTMLAttributes, ReactNode } from "react";
 
 type Router = {
   navigate(href: string): Promise<void>;
@@ -117,6 +117,7 @@ export async function refresh(): Promise<void> {
   await router.refresh();
 }
 
+` + submitHelperTS + `
 export function RouteProvider({ pathname = "", params = {}, searchParams = {}, children }: {
   pathname?: string;
   params?: Record<string, unknown>;
@@ -162,59 +163,85 @@ export function useRouter() {
 export function Link({ href, children, ...rest }: { href: string } & AnchorHTMLAttributes<HTMLAnchorElement>) {
   return createElement("a", { href, ...rest }, children);
 }
+
+export function Form({
+  action,
+  method = "post",
+  replace: replaceHistory,
+  onSuccess,
+  onError,
+  onSubmit,
+  children,
+  ...rest
+}: {
+  action?: string;
+  method?: string;
+  replace?: boolean;
+  onSuccess?: (response: Response) => void;
+  onError?: (error: unknown) => void;
+  children?: ReactNode;
+} & Omit<FormHTMLAttributes<HTMLFormElement>, "action" | "method">) {
+  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+    onSubmit?.(event);
+    if (event.defaultPrevented) return;
+    event.preventDefault();
+    void submit(event.currentTarget, {
+      action,
+      method,
+      replace: replaceHistory,
+      onSuccess,
+      onError,
+    });
+  };
+  return createElement("form", { action, method, onSubmit: handleSubmit, ...rest }, children);
+}
+
+type ErrorBoundaryProps = {
+  resetKey?: string;
+  fallback: (error: Error, reset: () => void) => ReactNode;
+  children?: ReactNode;
+};
+
+type ErrorBoundaryState = {
+  error: Error | null;
+};
+
+export class RouteErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
+  state: ErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
+    return { error: error instanceof Error ? error : new Error(String(error)) };
+  }
+
+  componentDidUpdate(prevProps: ErrorBoundaryProps) {
+    if (this.state.error && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ error: null });
+    }
+  }
+
+  render() {
+    if (this.state.error) {
+      return this.props.fallback(this.state.error, () => {
+        this.setState({ error: null });
+        void refresh();
+      });
+    }
+    return this.props.children;
+  }
+}
 `
 }
 
 func (React) NavigationAPIFile() string { return "navigation-api.ts" }
 
+func (r React) NavigationFiles() map[string]string {
+	return map[string]string{r.NavigationAPIFile(): r.NavigationAPI()}
+}
+
 func (React) MetadataModule() string {
 	return `import type { ReactNode } from 'react';
 
-type Dict = Record<string, unknown>;
-
-const metadataKeys = ['title', 'description', 'keywords', 'alternates', 'robots', 'openGraph'];
-const alternatesKeys = ['canonical'];
-const robotsKeys = ['index', 'follow'];
-const openGraphKeys = ['title', 'description', 'url', 'images'];
-
-function record(value: unknown, where: string, keys: string[]): Dict {
-	if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('bifrost: ' + where + ' must be an object');
-	const result = value as Dict;
-	for (const key of Object.keys(result)) {
-		if (result[key] === undefined) continue;
-		if (!keys.includes(key)) throw new Error('bifrost: unsupported ' + where + ' key "' + key + '"; supported keys: ' + keys.join(', '));
-	}
-	return result;
-}
-
-function text(value: unknown, where: string): string {
-	if (typeof value !== 'string') throw new Error('bifrost: ' + where + ' must be a string');
-	return value;
-}
-
-function flag(value: unknown, where: string): boolean {
-	if (typeof value !== 'boolean') throw new Error('bifrost: ' + where + ' must be a boolean');
-	return value;
-}
-
-function list(value: unknown, where: string): string[] {
-	if (typeof value === 'string') return [value];
-	if (Array.isArray(value) && value.every(item => typeof item === 'string')) return value as string[];
-	throw new Error('bifrost: ' + where + ' must be a string or an array of strings');
-}
-
-function merge(values: unknown[]): Dict {
-	const merged: Dict = {};
-	for (const value of values) {
-		if (value === undefined) continue;
-		const source = record(value, 'metadata', metadataKeys);
-		for (const key of Object.keys(source)) {
-			if (source[key] !== undefined) merged[key] = source[key];
-		}
-	}
-	return merged;
-}
-
+` + metadataCoreTS + `
 export function Metadata({ values }: { values: unknown[] }) {
 	const data = merge(values);
 	const tags: ReactNode[] = [];
@@ -305,12 +332,16 @@ func (React) ViewModule(spec Spec) (ViewOutput, error) {
 		}
 	}
 	if len(spec.Errors) > 0 {
-		imports.WriteString("import { refresh } from 'virtual:bifrost/navigation';\n")
+		imports.WriteString("import { RouteErrorBoundary, refresh } from 'virtual:bifrost/navigation';\n")
 	}
 
 	body := "<RoutePage {...props} />"
 	if spec.NotFoundPage {
 		body = "<RoutePage />"
+	}
+	if len(spec.Errors) > 0 && !spec.NotFoundPage {
+		deepest := len(spec.Errors) - 1
+		body = fmt.Sprintf("<RouteErrorBoundary resetKey={pageKey} fallback={(error, reset) => <ErrorPage%d error={error} reset={reset} />}>%s</RouteErrorBoundary>", deepest, body)
 	}
 	for index := range spec.Errors {
 		body = fmt.Sprintf("props.__bifrostError && props.__bifrostErrorLevel === %d ? <ErrorPage%d error={new Error(String(props.__bifrostError))} reset={() => void refresh()} /> : %s", index, index, body)

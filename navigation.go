@@ -23,6 +23,7 @@ type navigationRenderSink struct {
 	writer   http.ResponseWriter
 	page     navigationPage
 	status   int
+	headers  http.Header
 	limits   Limits
 	started  bool
 	finished bool
@@ -54,6 +55,7 @@ func (s *navigationRenderSink) finish() error {
 	if !s.started || s.finished {
 		return errors.New("bifrost: invalid navigation completion")
 	}
+	applyResponseHeaders(s.writer.Header(), s.headers)
 	s.writer.Header().Set("Content-Type", navigationMediaType)
 	s.writer.Header().Set("Cache-Control", "no-store")
 	s.writer.WriteHeader(s.status)
@@ -65,14 +67,15 @@ func (s *navigationRenderSink) committed() bool {
 	return s.finished
 }
 
-func (h *serverPageHandler) newSink(w http.ResponseWriter, request *http.Request, props json.RawMessage, document Document, status int) pageRenderSink {
+func (h *serverPageHandler) newSink(w http.ResponseWriter, request *http.Request, props json.RawMessage, document Document, status int, headers http.Header) (pageRenderSink, bool) {
 	if h.navigationView != "" && request.Header.Get("Accept") == navigationMediaType && request.Method == http.MethodGet {
 		return &navigationRenderSink{
-			writer: w,
-			page:   navigationPage{Build: h.navigationBuild, View: h.navigationView, Props: props, Document: protocolDocument(document)},
-			status: status,
-			limits: h.limits,
-		}
+			writer:  w,
+			page:    navigationPage{Build: h.navigationBuild, View: h.navigationView, Props: props, Document: protocolDocument(document)},
+			status:  status,
+			headers: headers,
+			limits:  h.limits,
+		}, true
 	}
-	return &httpRenderSink{writer: w, shell: h.shell, props: props, document: document, status: status, limits: h.limits, cacheControl: h.cacheControl}
+	return &httpRenderSink{writer: w, shell: h.shell, props: props, document: document, status: status, headers: headers, limits: h.limits, cacheControl: h.cacheControl}, false
 }

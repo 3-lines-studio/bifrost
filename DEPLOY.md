@@ -11,17 +11,26 @@ Bifrost deploys as one Go binary plus a Bun process that renders Server pages. T
 | Classic router, Server routes, `--embed-bun` | 118 MB | no |
 | Classic router, only Static and Client routes | 9 MB | no |
 
-Every App Router page renders on the server, so an App Router deploy always carries the renderer: either a `bun` on the host or the embedded copy. A classic-router app with only Static and Client routes prerenders at build time and never starts Bun.
+App Router pages default to Server rendering, so a dynamic App Router deploy carries the renderer (either `bun` on the host or `--embed-bun`). Pages that export `Static` or `const Mode = "static"` / `"client"` in `page.go` prerender at build time or mount on the client; an app with only Static and Client routes never starts Bun at runtime.
 
 ## Build
 
 ```sh
 go tool bifrost build .
+go tool bifrost build --target linux/amd64 .
+go tool bifrost build --target linux/arm64 --oci app.tar --oci-ref registry.example.com/site:v1 .
+go tool bifrost build --asset-base https://cdn.example.com .
+go tool bifrost build --export ./out .
 ```
 
 For the App Router this writes `.bifrost/bifrost-app`: the deployable binary, built with `-trimpath -buildvcs=false -ldflags=-s -w`. For the classic router it writes `.bifrost` and the generated `zz_bifrost_gen.go`, and you run `CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o app .` yourself.
 
-`--embed-bun` compiles Bun into the binary and removes the Bun dependency. Keep the default for hosts where `bee host setup` (or any Bun install) is available: the artifact stays 9.4 MB instead of 118 MB.
+- `--target linux/amd64|linux/arm64` cross-compiles cleanly from macOS or Linux: the `describe` and `generate` phases stay native to the build host, while the final Go binary (and `--embed-bun` renderer) targets the requested platform with `CGO_ENABLED=0`.
+- `--asset-base https://cdn.example.com` prefixes `/_bifrost/dist/` asset URLs in Vite and the emitted HTML so immutable build assets can be served from Cloudflare R2 or a CDN (`BIFROST_ASSET_BASE` can also override the origin at runtime).
+- `--export ./out` exports a Static/Client-only app to a static hosting directory (`index.html`, `<route>/index.html`, `_bifrost/dist/*`, `public/*`, and `_headers` with one-year immutable caching), ready for Cloudflare Pages, Workers Static Assets, R2, or S3.
+- `--oci app.tar` packages a standards-compliant OCI + Docker-loadable image archive directly from Go with no local Docker daemon required. Static/Client-only and `--embed-bun` apps build from `scratch`; host-Bun Server apps layer your ~9 MB binary on top of `--oci-base` (`oven/bun:1-slim` by default, with base blobs cached locally). The same image runs web (`/app/app`), Go workers (`/app/app worker`), sidecars (`/app/app sidecar`), and migrations (`/app/app migrate`) via `commands/`.
+
+`--embed-bun` compiles Bun into the binary and removes the Bun dependency. Keep the default for hosts or OCI images where Bun is available: the app layer stays ~9.4 MB instead of 118 MB.
 
 The build needs Go 1.27 or newer and `bun` plus `node_modules`, because Vite and the Static prerender run there. Run `bun install --frozen-lockfile` first in CI. Those are build-only: the runtime image needs neither.
 
@@ -34,6 +43,7 @@ BIFROST_BUN=/usr/local/bin/bun .bifrost/bifrost-app
 | Variable | Use |
 | --- | --- |
 | `BIFROST_ADDR` | Listen address, `:8080` by default. |
+| `BIFROST_ASSET_BASE` | Optional external CDN base URL for `/_bifrost/dist/` assets (overrides manifest `assetBase`). |
 | `BIFROST_BUN` | `bun` executable for the renderer. Falls back to `PATH`. |
 | `BIFROST_IDLE_TIMEOUT` | Exit after this long without connections, for socket-activated stacks. |
 | `LISTEN_FDS` / `LISTEN_PID` | systemd socket activation. `bifrost.Serve` serves the inherited socket. |

@@ -15,18 +15,22 @@ type RawProps json.RawMessage
 
 // Document describes request-scoped attributes on the root HTML element.
 // Empty Lang defaults to "en". Dir may be empty, "ltr", "rtl", or "auto".
+// Nonce, when set, is emitted as a CSP nonce attribute on Bifrost script tags.
 type Document struct {
 	Lang  string
 	Class string
 	Dir   string
+	Nonce string
 }
 
-// PageData lets a Server loader return props and root document attributes.
-// A loader may still return plain props when it needs no document attributes.
+// PageData lets a Server loader return props, root document attributes, HTTP
+// status, and custom response headers. A loader may still return plain props
+// when it needs none of these.
 type PageData struct {
 	Props          any
 	Document       Document
 	Status         int
+	Headers        http.Header
 	ErrorFallbacks int
 }
 

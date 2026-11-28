@@ -21,7 +21,6 @@ type clientRoute struct {
 
 func writeNavigation(sourceRoot, output string, plans []viewPlan, routes []clientRoute, fw view.Framework) error {
 	var modules strings.Builder
-	keys := make(map[string]string, len(plans))
 	for _, plan := range plans {
 		if !plan.Navigation {
 			continue
@@ -30,15 +29,15 @@ func writeNavigation(sourceRoot, output string, plans []viewPlan, routes []clien
 		if err != nil {
 			return err
 		}
-		key := strconv.Itoa(len(keys))
-		keys[plan.ID] = key
-		modules.WriteString(strconv.Quote(key) + ": () => import(" + strconv.Quote(filepath.ToSlash(source)) + "),\n")
+		modules.WriteString(strconv.Quote(plan.ID) + ": () => import(" + strconv.Quote(filepath.ToSlash(source)) + "),\n")
 	}
 	if modules.Len() == 0 {
 		return nil
 	}
-	if err := os.WriteFile(filepath.Join(output, "entries", fw.NavigationAPIFile()), []byte(fw.NavigationAPI()), 0o644); err != nil {
-		return err
+	for name, content := range fw.NavigationFiles() {
+		if err := os.WriteFile(filepath.Join(output, "entries", name), []byte(content), 0o644); err != nil {
+			return err
+		}
 	}
 	var table strings.Builder
 	for _, route := range routes {
@@ -46,7 +45,7 @@ func writeNavigation(sourceRoot, output string, plans []viewPlan, routes []clien
 		for _, name := range route.Params {
 			params = append(params, strconv.Quote(name))
 		}
-		fmt.Fprintf(&table, "{ pattern: new RegExp(%s), params: [%s], id: %s },\n", strconv.Quote(route.Regexp), strings.Join(params, ", "), strconv.Quote(keys[route.ID]))
+		fmt.Fprintf(&table, "{ pattern: new RegExp(%s), params: [%s], id: %s },\n", strconv.Quote(route.Regexp), strings.Join(params, ", "), strconv.Quote(route.ID))
 	}
 	client := strings.Replace(navigationClient, "./navigation-api", "./"+fw.NavigationAPIFile(), 1)
 	source := fw.NavigationRuntime() + "const routes = [\n" + table.String() + "];\nconst modules = {\n" + modules.String() + "};\n" + client
@@ -397,6 +396,33 @@ export function start(page) {
       }
     }
   }
+
+  const prefetched = new Set();
+
+  function prefetchLink(target) {
+    const link = target instanceof Element ? target.closest("a[href]") : null;
+    if (!link || link.hasAttribute("download") || link.hasAttribute("data-bifrost-reload") || link.hasAttribute("data-bifrost-no-prefetch") || link.relList.contains("external")) {
+      return;
+    }
+    let url;
+    try {
+      url = new URL(link.href);
+    } catch {
+      return;
+    }
+    if (url.origin !== location.origin || !["http:", "https:"].includes(url.protocol)) {
+      return;
+    }
+    const route = matchRoute(url.pathname);
+    if (!route || prefetched.has(route.id) || !Object.hasOwn(modules, route.id)) {
+      return;
+    }
+    prefetched.add(route.id);
+    void modules[route.id]().catch(() => { prefetched.delete(route.id); });
+  }
+
+  document.addEventListener("pointerenter", event => prefetchLink(event.target), true);
+  document.addEventListener("focusin", event => prefetchLink(event.target), true);
 
   document.addEventListener("click", event => {
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {

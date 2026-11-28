@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -539,8 +540,9 @@ func TestAppRouterErrorViewsReceiveAnErrorAndReset(t *testing.T) {
 	}
 	text := string(view)
 	for _, expected := range []string{
-		"import { refresh } from 'virtual:bifrost/navigation';",
+		"import { RouteErrorBoundary, refresh } from 'virtual:bifrost/navigation';",
 		"error={new Error(String(props.__bifrostError))} reset={() => void refresh()}",
+		"<RouteErrorBoundary resetKey={pageKey}",
 	} {
 		if !strings.Contains(text, expected) {
 			t.Fatalf("generated view does not contain %q:\n%s", expected, text)
@@ -691,7 +693,7 @@ func TestGeneratedMainInjectsRequestProps(t *testing.T) {
 		`values["pathname"] = r.URL.EscapedPath()`,
 		`"strings"`,
 		`reflect.ValueOf(props)`,
-		`a page loader must return a map with string keys, or bifrost.PageData with one`,
+		`a page loader must return a map with string keys, a struct, or bifrost.PageData with one`,
 	} {
 		if !strings.Contains(text, expected) {
 			t.Fatalf("generated main does not contain %q:\n%s", expected, text)
@@ -1215,10 +1217,161 @@ func TestAppRouterPreparesSvelteApp(t *testing.T) {
 	if !strings.Contains(string(mainSrc), `Framework: "svelte"`) {
 		t.Fatalf("generated main missing svelte framework:\n%s", mainSrc)
 	}
-	if _, err := os.Stat(filepath.Join(dir, ".bifrost", "views", "page-0.svelte")); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, ".bifrost", "views", "page-0.ts")); err != nil {
 		t.Fatalf("missing generated svelte view: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".bifrost", "views", "metadata.ts")); err != nil {
 		t.Fatalf("missing generated svelte metadata module: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".bifrost", "types.d.ts")); err != nil {
+		t.Fatalf("missing generated types.d.ts: %v", err)
+	}
+}
+
+func TestAppRouterSupportsStaticClientConfigureAndTypegen(t *testing.T) {
+	t.Cleanup(func() { useFramework(t.TempDir()) })
+	projectRoot := t.TempDir()
+	files := map[string]string{
+		"go.mod": "module typed.test/app\n\ngo 1.27.0\n",
+		"app/server.go": `package app
+
+import "github.com/3-lines-studio/bifrost"
+
+func Configure(cfg *bifrost.Config) error {
+	cfg.RenderConcurrency = 3
+	return nil
+}
+`,
+		"app/page.tsx": "export default function Page() { return null }\n",
+		"app/page.go": `package app
+
+import (
+	"net/http"
+	"time"
+)
+
+type Author struct {
+	Name string ` + "`json:\"name\"`" + `
+}
+
+type HomeProps struct {
+	Title     string    ` + "`json:\"title\"`" + `
+	Count     int       ` + "`json:\"count,omitempty\"`" + `
+	Published time.Time ` + "`json:\"published\"`" + `
+	Author    *Author   ` + "`json:\"author\"`" + `
+	Secret    string    ` + "`json:\"-\"`" + `
+}
+
+const Cache = "public, s-maxage=30"
+
+func Load(r *http.Request) (HomeProps, error) {
+	return HomeProps{Title: "Hello"}, nil
+}
+`,
+		"app/about/page.tsx": "export default function Page() { return null }\n",
+		"app/about/page.go": `package about
+
+const Mode = "static"
+`,
+		"app/blog/slug_/page.tsx": "export default function Page() { return null }\n",
+		"app/blog/slug_/page.go": `package blog
+
+import (
+	"context"
+
+	"github.com/3-lines-studio/bifrost"
+)
+
+func Static(ctx context.Context) ([]bifrost.StaticPage, error) {
+	return []bifrost.StaticPage{{Path: "/blog/hello", Props: map[string]string{"slug": "hello"}}}, nil
+}
+`,
+		"app/dashboard/page.tsx": "export default function Page() { return null }\n",
+		"app/dashboard/page.go": `package dashboard
+
+const Mode = "client"
+`,
+	}
+	for rel, content := range files {
+		full := filepath.Join(projectRoot, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Point go.mod at the working-tree bifrost module so go list resolves it offline.
+	bifrostDir, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	goMod := fmt.Sprintf("module typed.test/app\n\ngo 1.27.0\n\nrequire github.com/3-lines-studio/bifrost v0.0.0\n\nreplace github.com/3-lines-studio/bifrost => %s\n", filepath.ToSlash(bifrostDir))
+	if err := os.WriteFile(filepath.Join(projectRoot, "go.mod"), []byte(goMod), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	goSum, err := os.ReadFile(filepath.Join(bifrostDir, "go.sum"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projectRoot, "go.sum"), goSum, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tidy := exec.Command("go", "mod", "tidy")
+	tidy.Dir = projectRoot
+	if output, err := tidy.CombinedOutput(); err != nil {
+		t.Fatalf("go mod tidy: %v\n%s", err, output)
+	}
+
+	app, err := prepareAppRouter(context.Background(), projectRoot, filepath.Join(projectRoot, "app"), 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainData, err := os.ReadFile(filepath.Join(app.WorkDir, "main.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainText := string(mainData)
+	for _, want := range []string{
+		`if err := route3.Configure(&cfg); err != nil`,
+		`.WithCache(route3.Cache),`,
+		`bifrost.Static("/about",`,
+		`bifrost.Static("/blog/{slug}",`,
+		`bifrost.Client("/dashboard",`,
+		`enrichStaticPages`,
+	} {
+		if !strings.Contains(mainText, want) {
+			t.Fatalf("generated main missing %q:\n%s", want, mainText)
+		}
+	}
+	modData, err := os.ReadFile(filepath.Join(app.WorkDir, "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(modData), "go 1.27.0") {
+		t.Fatalf("generated go.mod does not target go 1.27.0:\n%s", modData)
+	}
+	typesData, err := os.ReadFile(filepath.Join(projectRoot, ".bifrost", "types.d.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	typesText := string(typesData)
+	for _, want := range []string{
+		`"/{$}": Record<string, never>;`,
+		`"/blog/{slug}": { "slug": string };`,
+		`"title": string`,
+		`"count"?: number`,
+		`"published": string`,
+		`"author": { "name": string } | null`,
+		`export type PageProps<P extends keyof BifrostPageProps>`,
+		`export function Form(`,
+		`export function submit(`,
+	} {
+		if !strings.Contains(typesText, want) {
+			t.Fatalf("generated types.d.ts missing %q:\n%s", want, typesText)
+		}
+	}
+	if strings.Contains(typesText, `"Secret"`) {
+		t.Fatalf("types.d.ts leaked json:\"-\" field:\n%s", typesText)
 	}
 }

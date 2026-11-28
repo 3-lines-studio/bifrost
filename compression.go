@@ -7,7 +7,7 @@ import (
 )
 
 var gzipWriters = sync.Pool{New: func() any {
-	writer, err := gzip.NewWriterLevel(nil, gzip.DefaultCompression)
+	writer, err := gzip.NewWriterLevel(nil, 3)
 	if err != nil {
 		return nil
 	}
@@ -26,7 +26,7 @@ type documentWriter struct {
 }
 
 func newDocumentWriter(writer http.ResponseWriter, request *http.Request) *documentWriter {
-	compressed := request.Method != http.MethodHead && acceptedEncodings(request.Header.Get("Accept-Encoding"))["gzip"] > 0
+	compressed := request.Method != http.MethodHead && acceptsGzip(request.Header.Get("Accept-Encoding"))
 	return &documentWriter{writer: writer, compressed: compressed}
 }
 

@@ -62,9 +62,66 @@ func TestDocumentAttributesAreNormalizedAndEscaped(t *testing.T) {
 			t.Fatalf("document lacks %q: %s", expected, opened)
 		}
 	}
-	for _, invalid := range []Document{{Lang: "../es"}, {Lang: "es", Dir: "sideways"}, {Lang: "es", Class: "bad\x00class"}} {
+	for _, invalid := range []Document{{Lang: "../es"}, {Lang: "es", Dir: "sideways"}, {Lang: "es", Class: "bad\x00class"}, {Lang: "es", Nonce: "bad nonce"}, {Lang: "es", Nonce: `bad"quote`}} {
 		if _, err := normalizeDocument(invalid); err == nil {
 			t.Fatalf("invalid document succeeded: %+v", invalid)
+		}
+	}
+}
+
+func TestDocumentNonceEmittedOnScriptTags(t *testing.T) {
+	doc, err := normalizeDocument(Document{Lang: "en", Nonce: "abc123XYZ+/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shell, err := dochtml.NewShell(protocol.AssetSet{Entry: protocol.FileRef{Path: "dist/app.js"}}, view.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := shell.Render(&out, []byte("<title>CSP</title>"), []byte("<main>ok</main>"), emptyProps, protocolDocument(doc)); err != nil {
+		t.Fatal(err)
+	}
+	rendered := out.String()
+	for _, want := range []string{
+		`<script nonce="abc123XYZ+/" id="__BIFROST_PROPS__" type="application/json">`,
+		`<script nonce="abc123XYZ+/" type="module" src="/_bifrost/dist/app.js"></script>`,
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("rendered document missing %q:\n%s", want, rendered)
+		}
+	}
+}
+
+func TestAssetBaseRewritesShellAndValidates(t *testing.T) {
+	base, err := dochtml.NormalizeAssetBase("https://cdn.example.com/")
+	if err != nil || base != "https://cdn.example.com" {
+		t.Fatalf("NormalizeAssetBase = %q, %v", base, err)
+	}
+	for _, invalid := range []string{"ftp://cdn.example.com", "cdn.example.com", "https://cdn.example.com/a b", `https://cdn.example.com/"`} {
+		if _, err := dochtml.NormalizeAssetBase(invalid); err == nil {
+			t.Fatalf("NormalizeAssetBase(%q) succeeded", invalid)
+		}
+	}
+	shell, err := dochtml.NewShellWithBase(protocol.AssetSet{
+		Entry:   protocol.FileRef{Path: "dist/app.js"},
+		Styles:  []protocol.FileRef{{Path: "dist/app.css"}},
+		Imports: []protocol.FileRef{{Path: "dist/chunk.js"}},
+	}, view.Default(), base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := shell.ClientDocument(emptyProps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`href="https://cdn.example.com/_bifrost/dist/app.css"`,
+		`href="https://cdn.example.com/_bifrost/dist/chunk.js"`,
+		`src="https://cdn.example.com/_bifrost/dist/app.js"`,
+	} {
+		if !bytes.Contains(doc, []byte(want)) {
+			t.Fatalf("shell with asset base missing %q:\n%s", want, doc)
 		}
 	}
 }

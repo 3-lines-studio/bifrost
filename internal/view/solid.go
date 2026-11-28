@@ -46,30 +46,35 @@ func (Solid) HydrateEntry(source string) string {
 }
 
 func (Solid) ServerEntry(source string) string {
-	return "import { generateHydrationScript, renderToStream, renderToString } from '@solidjs/web';\nimport * as M from " + source + ";\nexport async function render(props, signal) { let renderError; const onError = error => { renderError = error instanceof Error ? error : new Error(String(error)); }; const renderHead = Reflect.get(M, 'renderHead'); const Head = Reflect.get(M, 'Head'); const headFn = typeof renderHead === 'function' ? await renderHead(props) : typeof Head === 'function' ? () => Head(props) : null; const head = generateHydrationScript() + (headFn ? renderToString(typeof headFn === 'function' ? headFn : () => headFn) : ''); const source = renderToStream(() => M.Page(props), { signal, onError }); const reader = source.readable.getReader(); const body = new ReadableStream({ async pull(controller) { try { const result = await reader.read(); if (renderError) throw renderError; if (result.done) controller.close(); else controller.enqueue(result.value); } catch (error) { controller.error(error); } }, cancel(reason) { return reader.cancel(reason); } }); return { head, body }; }\n"
+	return "import { generateHydrationScript, renderToStream, renderToString } from '@solidjs/web';\nimport * as M from " + source + ";\nexport async function render(props, signal, options) { let renderError; const onError = error => { renderError = error instanceof Error ? error : new Error(String(error)); }; const renderHead = Reflect.get(M, 'renderHead'); const Head = Reflect.get(M, 'Head'); const headFn = typeof renderHead === 'function' ? await renderHead(props) : typeof Head === 'function' ? () => Head(props) : null; const renderedHead = headFn ? renderToString(typeof headFn === 'function' ? headFn : () => headFn) : ''; if (options?.headOnly) { const body = new ReadableStream({ start(controller) { controller.close(); } }); return { head: renderedHead, body }; } const head = generateHydrationScript() + renderedHead; const source = renderToStream(() => M.Page(props), { signal, onError }); const reader = source.readable.getReader(); const body = new ReadableStream({ async pull(controller) { try { const result = await reader.read(); if (renderError) throw renderError; if (result.done) controller.close(); else controller.enqueue(result.value); } catch (error) { controller.error(error); } }, cancel(reason) { return reader.cancel(reason); } }); return { head, body }; }\n"
 }
 
 func (Solid) NavigationRuntime() string {
-	return `import { hydrate, render } from "@solidjs/web";
+	return `import { createSignal } from "solid-js";
+import { hydrate } from "@solidjs/web";
+import { RouteShell } from "./navigation-api.tsx";
 
 const runtime = {
   hydrate(app, view, props, pathname, onError) {
-    let dispose = hydrate(() => view.renderPage(props, pathname), app, { onError });
-    const swap = tree => {
-      dispose();
-      app.replaceChildren();
-      dispose = render(() => tree, app);
+    const [state, setState] = createSignal({ layers: view.layers(props, pathname), props });
+    hydrate(() => <RouteShell state={state} />, app, { onError });
+    return {
+      render(tree) {
+        setState(tree);
+      },
+      pending(tree) {
+        setState(tree);
+      },
     };
-    return { render: swap, pending: swap };
   },
   page(view, props, pathname) {
-    return view.renderPage(props, pathname);
+    return { layers: view.layers(props, pathname), props };
   },
   render(root, tree) {
     root.render(tree);
   },
   pending(root, view, props, pathname) {
-    root.pending(view.renderPending(props, pathname));
+    root.pending({ layers: view.renderPending(props, pathname), props });
   },
 };
 `
@@ -78,7 +83,7 @@ const runtime = {
 func (Solid) NavigationAPIFile() string { return "navigation-api.tsx" }
 
 func (Solid) NavigationAPI() string {
-	return `import { createContext, useContext } from "solid-js";
+	return `import { createContext, createMemo, useContext } from "solid-js";
 import type { JSX } from "solid-js";
 
 type Router = {
@@ -93,7 +98,19 @@ type Route = {
   searchParams: Record<string, unknown>;
 };
 
-const route = createContext<Route>({ pathname: "", params: {}, searchParams: {} });
+export type ShellLayer = {
+  key: string;
+  component: (props: any) => JSX.Element;
+  leafProps?: (props: Record<string, unknown>) => Record<string, unknown>;
+};
+
+export type ShellState = {
+  layers: ShellLayer[];
+  props: Record<string, unknown>;
+};
+
+const defaultRoute: Route = { pathname: "", params: {}, searchParams: {} };
+const route = createContext<() => Route>(() => defaultRoute);
 const Route = route;
 
 let router: Router | undefined;
@@ -123,29 +140,95 @@ export async function refresh(): Promise<void> {
   await router.refresh();
 }
 
+` + submitHelperTS + `
 export function RouteProvider(props: {
+  route?: () => Route;
   pathname?: string;
   params?: Record<string, unknown>;
   searchParams?: Record<string, unknown>;
   children?: JSX.Element;
 }) {
+  const value = props.route ?? (() => ({
+    pathname: props.pathname ?? "",
+    params: props.params ?? {},
+    searchParams: props.searchParams ?? {},
+  }));
+  return <Route value={value}>{props.children}</Route>;
+}
+
+function liveProps(get: () => Record<string, unknown>): Record<string, unknown> {
+  return new Proxy({} as Record<string, unknown>, {
+    get(_, key) {
+      return get()[key as string];
+    },
+    has(_, key) {
+      return key in get();
+    },
+    ownKeys() {
+      return Reflect.ownKeys(get());
+    },
+    getOwnPropertyDescriptor(_, key) {
+      const target = get();
+      if (key in target) {
+        return { enumerable: true, configurable: true, value: target[key as string] };
+      }
+      return undefined;
+    },
+  });
+}
+
+function RouteLayer(props: { state: () => ShellState; index: number }): JSX.Element {
+  const layer = createMemo(
+    () => {
+      const list = props.state().layers;
+      const current = list[props.index];
+      if (!current) return undefined;
+      return { current, hasChild: props.index + 1 < list.length };
+    },
+    { equals: (a, b) => a?.current.key === b?.current.key && a?.current.component === b?.current.component && a?.hasChild === b?.hasChild },
+  );
+  return createMemo(() => {
+    const entry = layer();
+    if (!entry) return null;
+    const Comp = entry.current.component;
+    if (entry.hasChild) {
+      return (
+        <Comp params={props.state().props.params}>
+          <RouteLayer state={props.state} index={props.index + 1} />
+        </Comp>
+      );
+    }
+    const leaf = liveProps(() => (entry.current.leafProps ? entry.current.leafProps(props.state().props) : props.state().props));
+    return <Comp {...leaf} />;
+  }) as unknown as JSX.Element;
+}
+
+export function RouteShell(props: { state: () => ShellState }) {
+  const routeAccessor = () => {
+    const current = props.state().props;
+    return {
+      pathname: typeof current.pathname === "string" ? current.pathname : "",
+      params: (current.params as Record<string, unknown>) ?? {},
+      searchParams: (current.searchParams as Record<string, unknown>) ?? {},
+    };
+  };
   return (
-    <Route value={{ pathname: props.pathname ?? "", params: props.params ?? {}, searchParams: props.searchParams ?? {} }}>
-      {props.children}
-    </Route>
+    <RouteProvider route={routeAccessor}>
+      <RouteLayer state={props.state} index={0} />
+    </RouteProvider>
   );
 }
 
 export function usePathname(): string {
-  return useContext(route).pathname;
+  return useContext(route)().pathname;
 }
 
 export function useParams(): Record<string, unknown> {
-  return useContext(route).params;
+  return useContext(route)().params;
 }
 
 export function useSearchParams(): URLSearchParams {
-  const { searchParams } = useContext(route);
+  const { searchParams } = useContext(route)();
   const values = new URLSearchParams();
   for (const [key, value] of Object.entries(searchParams)) {
     if (Array.isArray(value)) {
@@ -172,57 +255,51 @@ export function useRouter() {
 export function Link(props: { href: string; children?: JSX.Element } & Record<string, unknown>) {
   return <a {...props} />;
 }
+
+export function Form(props: {
+  action?: string;
+  method?: string;
+  replace?: boolean;
+  onSuccess?: (response: Response) => void;
+  onError?: (error: unknown) => void;
+  onSubmit?: (event: SubmitEvent) => void;
+  children?: JSX.Element;
+} & Record<string, unknown>) {
+  const handleSubmit = (event: SubmitEvent) => {
+    props.onSubmit?.(event);
+    if (event.defaultPrevented) return;
+    event.preventDefault();
+    void submit(event.currentTarget as HTMLFormElement, {
+      action: props.action,
+      method: props.method,
+      replace: props.replace,
+      onSuccess: props.onSuccess,
+      onError: props.onError,
+    });
+  };
+  return (
+    <form
+      action={props.action}
+      method={props.method ?? "post"}
+      onSubmit={handleSubmit}
+      class={props.class as string | undefined}
+      id={props.id as string | undefined}
+    >
+      {props.children}
+    </form>
+  );
+}
 `
+}
+
+func (s Solid) NavigationFiles() map[string]string {
+	return map[string]string{s.NavigationAPIFile(): s.NavigationAPI()}
 }
 
 func (Solid) MetadataModule() string {
 	return `import type { JSX } from 'solid-js';
 
-type Dict = Record<string, unknown>;
-
-const metadataKeys = ['title', 'description', 'keywords', 'alternates', 'robots', 'openGraph'];
-const alternatesKeys = ['canonical'];
-const robotsKeys = ['index', 'follow'];
-const openGraphKeys = ['title', 'description', 'url', 'images'];
-
-function record(value: unknown, where: string, keys: string[]): Dict {
-	if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('bifrost: ' + where + ' must be an object');
-	const result = value as Dict;
-	for (const key of Object.keys(result)) {
-		if (result[key] === undefined) continue;
-		if (!keys.includes(key)) throw new Error('bifrost: unsupported ' + where + ' key "' + key + '"; supported keys: ' + keys.join(', '));
-	}
-	return result;
-}
-
-function text(value: unknown, where: string): string {
-	if (typeof value !== 'string') throw new Error('bifrost: ' + where + ' must be a string');
-	return value;
-}
-
-function flag(value: unknown, where: string): boolean {
-	if (typeof value !== 'boolean') throw new Error('bifrost: ' + where + ' must be a boolean');
-	return value;
-}
-
-function list(value: unknown, where: string): string[] {
-	if (typeof value === 'string') return [value];
-	if (Array.isArray(value) && value.every(item => typeof item === 'string')) return value as string[];
-	throw new Error('bifrost: ' + where + ' must be a string or an array of strings');
-}
-
-function merge(values: unknown[]): Dict {
-	const merged: Dict = {};
-	for (const value of values) {
-		if (value === undefined) continue;
-		const source = record(value, 'metadata', metadataKeys);
-		for (const key of Object.keys(source)) {
-			if (source[key] !== undefined) merged[key] = source[key];
-		}
-	}
-	return merged;
-}
-
+` + metadataCoreTS + `
 export function Metadata({ values }: { values: unknown[] }) {
 	const data = merge(values);
 	const tags: JSX.Element[] = [];
@@ -266,7 +343,7 @@ func (Solid) SupportedVersion(version string) bool {
 
 func (Solid) ViewModule(spec Spec) (ViewOutput, error) {
 	var imports strings.Builder
-	imports.WriteString("import { RouteProvider } from 'virtual:bifrost/navigation';\n")
+	imports.WriteString("import { RouteShell } from 'virtual:bifrost/navigation';\n")
 	for _, source := range spec.Metadata {
 		name := "metadata"
 		if source.Generate {
@@ -304,24 +381,9 @@ func (Solid) ViewModule(spec Spec) (ViewOutput, error) {
 		imports.WriteString("import { refresh } from 'virtual:bifrost/navigation';\n")
 	}
 
-	body := "<RoutePage {...props} />"
-	if spec.NotFoundPage {
-		body = "<RoutePage />"
-	}
-	for index := range spec.Errors {
-		body = fmt.Sprintf("props.__bifrostError && props.__bifrostErrorLevel === %d ? <ErrorPage%d error={new Error(String(props.__bifrostError))} reset={() => void refresh()} /> : %s", index, index, body)
-	}
-	if spec.NotFound != nil {
-		body = "props.__bifrostNotFound ? <NotFound /> : " + body
-	}
-	wrap := func(content string) string {
-		wrapped := "{" + content + "}"
-		for index := len(spec.Wrappers) - 1; index >= 0; index-- {
-			wrapper := spec.Wrappers[index]
-			wrapped = fmt.Sprintf("<%s params={props.params}>%s</%s>", wrapper.As, wrapped, wrapper.As)
-		}
-		return "<RouteProvider pathname={props.pathname} params={props.params} searchParams={props.searchParams}>" + wrapped + "</RouteProvider>"
-	}
+	wrappersCode := buildWrapperLayers(spec.Wrappers)
+	leafCode := buildLeafLayer(spec, false)
+
 	head := ""
 	switch {
 	case spec.MetadataUsesProps:
@@ -331,9 +393,61 @@ func (Solid) ViewModule(spec Spec) (ViewOutput, error) {
 	case !spec.NotFoundPage:
 		head = "export * from " + strconv.Quote(spec.Page.Path) + ";\n"
 	}
-	source := imports.String() + head + "export function renderPage(props: Record<string, unknown>, pageKey?: string) {\n  return " + wrap(body) + ";\n}\nexport function Page(props: Record<string, unknown>) {\n  return renderPage(props);\n}\n"
+
+	var body strings.Builder
+	body.WriteString(imports.String())
+	body.WriteString(head)
+	body.WriteString("export function layers(props: Record<string, unknown>, pageKey?: string) {\n")
+	body.WriteString("  const key = pageKey ?? String(props.pathname ?? '');\n")
+	body.WriteString("  const list = [\n")
+	body.WriteString(wrappersCode)
+	body.WriteString("  ];\n")
+	body.WriteString(leafCode)
+	body.WriteString("  return list;\n}\n")
 	if spec.Loading != nil {
-		source += "export function renderPending(props: Record<string, unknown>, pageKey?: string) {\n  return " + wrap("<RouteLoading />") + ";\n}\n"
+		body.WriteString("export function renderPending(props: Record<string, unknown>, pageKey?: string) {\n")
+		body.WriteString("  const key = pageKey ?? String(props.pathname ?? '');\n")
+		body.WriteString("  return [\n")
+		body.WriteString(wrappersCode)
+		body.WriteString("    { key: 'loading:' + key, component: RouteLoading, leafProps: () => ({}) },\n")
+		body.WriteString("  ];\n}\n")
 	}
-	return ViewOutput{Main: source}, nil
+	body.WriteString("export function renderPage(props: Record<string, unknown>, pageKey?: string) {\n")
+	body.WriteString("  const current = { layers: layers(props, pageKey), props };\n")
+	body.WriteString("  return <RouteShell state={() => current} />;\n}\n")
+	body.WriteString("export function Page(props: Record<string, unknown>) {\n")
+	body.WriteString("  return renderPage(props);\n}\n")
+	return ViewOutput{Main: body.String()}, nil
+}
+
+func buildWrapperLayers(wrappers []Wrapper) string {
+	var out strings.Builder
+	for _, wrapper := range wrappers {
+		keyExpr := strconv.Quote(wrapper.Key)
+		if wrapper.Template {
+			keyExpr = strconv.Quote(wrapper.Key+":") + " + key"
+		}
+		fmt.Fprintf(&out, "    { key: %s, component: %s },\n", keyExpr, wrapper.As)
+	}
+	return out.String()
+}
+
+func buildLeafLayer(spec Spec, _ bool) string {
+	var out strings.Builder
+	if spec.NotFound != nil {
+		out.WriteString("  if (props.__bifrostNotFound) {\n")
+		out.WriteString("    list.push({ key: 'not-found:' + key, component: NotFound, leafProps: () => ({}) });\n")
+		out.WriteString("    return list;\n  }\n")
+	}
+	for index := range spec.Errors {
+		fmt.Fprintf(&out, "  if (props.__bifrostError && props.__bifrostErrorLevel === %d) {\n", index)
+		fmt.Fprintf(&out, "    list.push({ key: 'error-%d:' + key, component: ErrorPage%d, leafProps: p => ({ error: new Error(String(p.__bifrostError)), reset: () => void refresh() }) });\n", index, index)
+		out.WriteString("    return list;\n  }\n")
+	}
+	if spec.NotFoundPage {
+		out.WriteString("  list.push({ key: 'not-found-page:' + key, component: RoutePage, leafProps: () => ({}) });\n")
+	} else {
+		out.WriteString("  list.push({ key: 'page:' + key, component: RoutePage });\n")
+	}
+	return out.String()
 }

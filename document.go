@@ -69,7 +69,25 @@ func normalizeDocument(document Document) (Document, error) {
 		}
 	}
 	document.Class = strings.Join(strings.Fields(document.Class), " ")
+	if document.Nonce != "" {
+		if err := validateNonce(document.Nonce); err != nil {
+			return Document{}, err
+		}
+	}
 	return document, nil
+}
+
+func validateNonce(value string) error {
+	if len(value) > 256 {
+		return errors.New("document nonce exceeds 256 bytes")
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c <= 0x20 || c >= 0x7f || c == '"' || c == '\'' || c == '<' || c == '>' {
+			return errors.New("document nonce contains an invalid character")
+		}
+	}
+	return nil
 }
 
 func validLanguageTag(value string) bool {
@@ -93,11 +111,11 @@ func validLanguageTag(value string) bool {
 }
 
 func protocolDocument(document Document) protocol.DocumentAttributes {
-	return protocol.DocumentAttributes{Lang: document.Lang, Class: document.Class, Dir: document.Dir}
+	return protocol.DocumentAttributes{Lang: document.Lang, Class: document.Class, Dir: document.Dir, Nonce: document.Nonce}
 }
 
 func documentFromProtocol(document protocol.DocumentAttributes) Document {
-	return Document{Lang: document.Lang, Class: document.Class, Dir: document.Dir}
+	return Document{Lang: document.Lang, Class: document.Class, Dir: document.Dir, Nonce: document.Nonce}
 }
 
 func splitPageData(value any) (any, Document, error) {

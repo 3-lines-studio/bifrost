@@ -47,6 +47,7 @@ type DocumentAttributes struct {
 	Lang  string `json:"lang"`
 	Class string `json:"class,omitempty"`
 	Dir   string `json:"dir,omitempty"`
+	Nonce string `json:"nonce,omitempty"`
 }
 
 type Manifest struct {
@@ -56,6 +57,7 @@ type Manifest struct {
 	Toolchain   Toolchain     `json:"toolchain"`
 	Runtime     *FileRef      `json:"runtime,omitempty"`
 	RuntimeKind string        `json:"runtimeKind,omitempty"`
+	AssetBase   string        `json:"assetBase,omitempty"`
 	Views       []BuiltView   `json:"views"`
 	Routes      []BuiltRoute  `json:"routes"`
 	ClientFiles []FileRef     `json:"clientFiles,omitempty"`

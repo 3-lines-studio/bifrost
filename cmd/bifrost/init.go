@@ -147,7 +147,9 @@ import tailwindcss from '@tailwindcss/vite';
 
 export default defineConfig({ plugins: [react(), tailwindcss()] });
 `,
-		"bifrost.d.ts": `declare module 'virtual:bifrost/routes' {
+		"bifrost.d.ts": `/// <reference path="./.bifrost/types.d.ts" />
+
+declare module 'virtual:bifrost/routes' {
   export interface BifrostRoute {
     pattern: string;
     view: string;
@@ -160,10 +162,19 @@ export default defineConfig({ plugins: [react(), tailwindcss()] });
 }
 
 declare module 'virtual:bifrost/navigation' {
+  export type SubmitOptions = {
+    action?: string;
+    method?: string;
+    replace?: boolean;
+    onSuccess?: (response: Response) => void;
+    onError?: (error: unknown) => void;
+  };
   export function navigate(href: string): Promise<void>;
   export function replace(href: string): Promise<void>;
   export function refresh(): Promise<void>;
+  export function submit(target: HTMLFormElement | FormData, options?: SubmitOptions): Promise<Response>;
   export function Link(props: { href: string; children?: unknown } & Record<string, unknown>): any;
+  export function Form(props: { action?: string; method?: string; replace?: boolean; onSuccess?: (response: Response) => void; onError?: (error: unknown) => void; children?: unknown } & Record<string, unknown>): any;
   export function usePathname(): string;
   export function useParams(): Record<string, string | string[]>;
   export function useSearchParams(): URLSearchParams;
@@ -216,7 +227,7 @@ import (
 func Load(r *http.Request) (any, error) {
 	return bifrost.PageData{
 		Props:    map[string]string{"name": r.URL.Query().Get("name")},
-		Document: bifrost.Document{Lang: "es", Class: "theme-dark", Dir: "ltr"},
+		Document: bifrost.Document{Lang: "en", Class: "theme-dark", Dir: "ltr"},
 	}, nil
 }
 `,

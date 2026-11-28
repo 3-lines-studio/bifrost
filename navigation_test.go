@@ -12,6 +12,9 @@ import (
 
 func TestNavigationRunsLoaderAndReturnsPageData(t *testing.T) {
 	render := &fakeRenderer{render: func(_ context.Context, request renderRequest, sink renderSink) error {
+		if !request.HeadOnly {
+			t.Fatalf("navigation render did not set HeadOnly")
+		}
 		if string(request.Props) != `{"slug":"hello"}` {
 			t.Fatalf("props = %s", request.Props)
 		}
@@ -25,13 +28,21 @@ func TestNavigationRunsLoaderAndReturnsPageData(t *testing.T) {
 	handler.navigationView = "view"
 	handler.navigationBuild = "build"
 	handler.load = func(r *http.Request) (any, error) {
-		return PageData{Props: map[string]string{"slug": r.URL.Query().Get("slug")}, Document: Document{Lang: "es", Class: "dark", Dir: "ltr"}, Status: http.StatusNotFound}, nil
+		headers := make(http.Header)
+		headers.Add("Set-Cookie", "sid=123; Path=/")
+		headers.Set("Cache-Control", "public, max-age=300")
+		return PageData{
+			Props:    map[string]string{"slug": r.URL.Query().Get("slug")},
+			Document: Document{Lang: "es", Class: "dark", Dir: "ltr"},
+			Status:   http.StatusNotFound,
+			Headers:  headers,
+		}, nil
 	}
 	request := httptest.NewRequest(http.MethodGet, "/server?slug=hello", nil)
 	request.Header.Set("Accept", navigationMediaType)
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
-	if response.Code != http.StatusNotFound || response.Header().Get("Content-Type") != navigationMediaType || response.Header().Get("Cache-Control") != "no-store" || response.Header().Get("Vary") != "Accept" {
+	if response.Code != http.StatusNotFound || response.Header().Get("Content-Type") != navigationMediaType || response.Header().Get("Cache-Control") != "no-store" || response.Header().Get("Vary") != "Accept" || response.Header().Get("Set-Cookie") != "sid=123; Path=/" {
 		t.Fatalf("response = %d %v", response.Code, response.Header())
 	}
 	var data navigationPage

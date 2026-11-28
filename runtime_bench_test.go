@@ -74,12 +74,12 @@ func BenchmarkPlainHTTPHandler(b *testing.B) {
 func BenchmarkDynamicStaticLookup(b *testing.B) {
 	for _, size := range []int{1, 100, 10_000} {
 		b.Run(fmt.Sprintf("paths_%d", size), func(b *testing.B) {
-			files := make(map[string]protocol.FileRef, size)
+			files := make(map[string]preparedArtifact, size)
 			assets := fstest.MapFS{}
 			for i := range size {
 				requestPath := fmt.Sprintf("/page/%d", i)
 				filePath := fmt.Sprintf("pages/%d.html", i)
-				files[requestPath] = protocol.FileRef{Path: filePath, Size: 1}
+				files[requestPath] = prepareArtifact(protocol.FileRef{Path: filePath, Size: 1}, nil, "text/html; charset=utf-8")
 				assets[filePath] = &fstest.MapFile{Data: []byte("x")}
 			}
 			handler := &staticPageHandler{assets: assets, files: files}

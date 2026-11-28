@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -41,10 +42,74 @@ type Options struct {
 	SourceMaps          bool
 	HostBun             bool
 	ViteConfig          string
+	AssetBase           string
+	TargetOS            string
+	TargetArch          string
+	ExportDir           string
 	RouteParams         map[string][]string
 	OnDescribe          func(protocol.DescribeResult)
 	OnOutput            func(string)
 	Version             string
+}
+
+// ParseTarget parses a cross-build target like "linux/amd64" or "linux/arm64".
+// An empty string returns empty OS and Arch (build for the current host).
+func ParseTarget(target string) (goos, goarch string, err error) {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return "", "", nil
+	}
+	osName, archName, ok := strings.Cut(target, "/")
+	if !ok || osName == "" || archName == "" || strings.Contains(archName, "/") {
+		return "", "", fmt.Errorf("bifrost: invalid --target %q (expected os/arch, e.g. linux/amd64 or linux/arm64)", target)
+	}
+	if osName == "windows" {
+		return "", "", errors.New("bifrost: windows is not supported")
+	}
+	switch osName {
+	case "linux", "darwin":
+	default:
+		return "", "", fmt.Errorf("bifrost: unsupported target OS %q (supported: linux, darwin)", osName)
+	}
+	switch archName {
+	case "amd64", "arm64":
+	default:
+		return "", "", fmt.Errorf("bifrost: unsupported target architecture %q (supported: amd64, arm64)", archName)
+	}
+	return osName, archName, nil
+}
+
+func bunCompileTarget(goos, goarch string) string {
+	if goos == "" || goarch == "" {
+		return ""
+	}
+	if goos == runtime.GOOS && goarch == runtime.GOARCH {
+		return ""
+	}
+	bunArch := goarch
+	if goarch == "amd64" {
+		bunArch = "x64"
+	}
+	return "bun-" + goos + "-" + bunArch
+}
+
+func withEnv(base []string, overrides ...string) []string {
+	keys := make(map[string]struct{}, len(overrides))
+	for _, entry := range overrides {
+		if k, _, ok := strings.Cut(entry, "="); ok {
+			keys[k] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		if k, _, ok := strings.Cut(entry, "="); ok {
+			if _, drop := keys[k]; drop {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	return append(out, overrides...)
 }
 
 type packageInfo struct {
@@ -167,8 +232,15 @@ func Build(ctx context.Context, options Options) error {
 			return err
 		}
 	}
+	assetBase, err := dochtml.NormalizeAssetBase(options.AssetBase)
+	if err != nil {
+		return err
+	}
+	if options.Development {
+		assetBase = ""
+	}
 	if !options.ExternalDevelopment {
-		if err := buildFrontend(ctx, describe, temporary, plans, options.SourceMaps, options.ViteConfig, options.Development); err != nil {
+		if err := buildFrontend(ctx, describe, temporary, plans, options.SourceMaps, options.ViteConfig, assetBase, options.Development); err != nil {
 			return err
 		}
 	}
@@ -184,14 +256,12 @@ func Build(ctx context.Context, options Options) error {
 	embedScript := embedRuntime && options.HostBun
 	var runtimeRef *protocol.FileRef
 	runtimeKind := ""
-	if buildRender || (embedRuntime && !embedScript) {
-		ref, err := buildRuntime(ctx, describe.SourceRoot, temporary)
+	if embedRuntime && !embedScript {
+		ref, err := buildRuntime(ctx, describe.SourceRoot, temporary, options.TargetOS, options.TargetArch)
 		if err != nil {
 			return err
 		}
-		if embedRuntime && !embedScript {
-			runtimeRef = &ref
-		}
+		runtimeRef = &ref
 	}
 
 	var views []protocol.BuiltView
@@ -208,7 +278,7 @@ func Build(ctx context.Context, options Options) error {
 	if staticWorkers <= 0 {
 		staticWorkers = 4
 	}
-	routes, err := buildRoutes(ctx, temporary, describe.Spec, generated.Pages, routeViews, views, buildRender, options.Development, staticWorkers, describe.Limits, fw)
+	routes, err := buildRoutes(ctx, temporary, describe.Spec, generated.Pages, routeViews, views, buildRender, options.Development, staticWorkers, describe.Limits, fw, assetBase)
 	if err != nil {
 		return err
 	}
@@ -273,6 +343,7 @@ func Build(ctx context.Context, options Options) error {
 		},
 		Runtime:     runtimeRef,
 		RuntimeKind: runtimeKind,
+		AssetBase:   assetBase,
 		Views:       views,
 		Routes:      routes,
 		ClientFiles: clientFiles,
@@ -334,6 +405,11 @@ func Build(ctx context.Context, options Options) error {
 	_ = os.RemoveAll(backup)
 	if options.OnOutput != nil {
 		options.OnOutput(output)
+	}
+	if options.ExportDir != "" {
+		if err := ExportStatic(output, options.ExportDir); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -412,7 +488,13 @@ func runPhase(ctx context.Context, dir, packagePath, phase string, result any) e
 	command := exec.CommandContext(ctx, "go", "run", packagePath)
 	command.Dir = dir
 	command.ExtraFiles = []*os.File{writer}
-	command.Env = append(os.Environ(), "BIFROST_PHASE="+phase, "BIFROST_FD=3")
+	// describe and generate execute on the build host even during cross-builds.
+	command.Env = withEnv(os.Environ(),
+		"GOOS="+runtime.GOOS,
+		"GOARCH="+runtime.GOARCH,
+		"BIFROST_PHASE="+phase,
+		"BIFROST_FD=3",
+	)
 	command.Stdout = os.Stdout
 	command.Stderr = os.Stderr
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -542,12 +624,13 @@ type viteBuildRequest struct {
 	Root       string               `json:"root"`
 	SourceMaps bool                 `json:"sourceMaps"`
 	ConfigFile string               `json:"configFile,omitempty"`
+	AssetBase  string               `json:"assetBase,omitempty"`
 	Routes     []protocol.RouteSpec `json:"routes"`
 	Client     viteTargetRequest    `json:"client"`
 	Server     *viteTargetRequest   `json:"server,omitempty"`
 }
 
-func buildFrontend(ctx context.Context, describe protocol.DescribeResult, output string, plans []viewPlan, sourceMaps bool, viteConfig string, development bool) error {
+func buildFrontend(ctx context.Context, describe protocol.DescribeResult, output string, plans []viewPlan, sourceMaps bool, viteConfig, assetBase string, development bool) error {
 	if len(plans) == 0 {
 		return nil
 	}
@@ -563,6 +646,7 @@ func buildFrontend(ctx context.Context, describe protocol.DescribeResult, output
 		Root:       describe.SourceRoot,
 		SourceMaps: sourceMaps,
 		ConfigFile: viteConfig,
+		AssetBase:  assetBase,
 		Routes:     describe.Spec.Routes,
 		Client: viteTargetRequest{
 			Entries:  clientEntries,
@@ -612,13 +696,18 @@ func writeRuntimeScript(output string) (protocol.FileRef, error) {
 	return fileRef(output, destination)
 }
 
-func buildRuntime(ctx context.Context, sourceRoot, output string) (protocol.FileRef, error) {
+func buildRuntime(ctx context.Context, sourceRoot, output, targetOS, targetArch string) (protocol.FileRef, error) {
 	source := filepath.Join(output, "entries", "runtime.ts")
 	if err := os.WriteFile(source, []byte(renderproc.RuntimeSource), 0o644); err != nil {
 		return protocol.FileRef{}, err
 	}
 	destination := filepath.Join(output, "runtime", "bifrost-renderer")
-	command := exec.CommandContext(ctx, "bun", "build", source, "--compile", "--minify", "--outfile", destination)
+	args := []string{"build", source, "--compile", "--minify"}
+	if target := bunCompileTarget(targetOS, targetArch); target != "" {
+		args = append(args, "--target="+target)
+	}
+	args = append(args, "--outfile", destination)
+	command := exec.CommandContext(ctx, "bun", args...)
 	command.Dir = sourceRoot
 	command.Stdout = os.Stdout
 	command.Stderr = os.Stderr
@@ -893,7 +982,7 @@ func collectRefs(root, directory string) ([]protocol.FileRef, error) {
 	return refs, err
 }
 
-func buildRoutes(ctx context.Context, output string, spec protocol.Spec, generated []protocol.GeneratedPage, routeViews map[string]string, views []protocol.BuiltView, needsRender, development bool, staticWorkers int, limits protocol.RuntimeLimits, fw view.Framework) ([]protocol.BuiltRoute, error) {
+func buildRoutes(ctx context.Context, output string, spec protocol.Spec, generated []protocol.GeneratedPage, routeViews map[string]string, views []protocol.BuiltView, needsRender, development bool, staticWorkers int, limits protocol.RuntimeLimits, fw view.Framework, assetBase string) ([]protocol.BuiltRoute, error) {
 	pagesByPattern := make(map[string][]protocol.GeneratedPage)
 	for _, page := range generated {
 		pagesByPattern[page.Pattern] = append(pagesByPattern[page.Pattern], page)
@@ -905,7 +994,15 @@ func buildRoutes(ctx context.Context, output string, spec protocol.Spec, generat
 	var process *renderproc.Process
 	var err error
 	if needsRender {
-		process, err = renderproc.Start(filepath.Join(output, "runtime", "bifrost-renderer"), output)
+		runtimeScript := filepath.Join(output, "entries", "runtime.ts")
+		if err := os.WriteFile(runtimeScript, []byte(renderproc.RuntimeSource), 0o644); err != nil {
+			return nil, err
+		}
+		bunPath, bunErr := exec.LookPath("bun")
+		if bunErr != nil {
+			return nil, errors.New("bifrost: bun is required to prerender static routes")
+		}
+		process, err = renderproc.StartCommand(bunPath, []string{runtimeScript}, output)
 		if err != nil {
 			return nil, err
 		}
@@ -922,7 +1019,7 @@ func buildRoutes(ctx context.Context, output string, spec protocol.Spec, generat
 			if development {
 				documents, err = writeDevelopmentStaticDocuments(output, builtView, pagesByPattern[route.Pattern], fw)
 			} else {
-				documents, err = renderStaticPages(ctx, process, output, builtView, pagesByPattern[route.Pattern], staticWorkers, limits, fw)
+				documents, err = renderStaticPages(ctx, process, output, builtView, pagesByPattern[route.Pattern], staticWorkers, limits, fw, assetBase)
 			}
 			if err != nil {
 				return nil, err
@@ -937,7 +1034,7 @@ func buildRoutes(ctx context.Context, output string, spec protocol.Spec, generat
 func writeDevelopmentStaticDocuments(output string, builtView protocol.BuiltView, pages []protocol.GeneratedPage, fw view.Framework) ([]protocol.Document, error) {
 	documents := make([]protocol.Document, len(pages))
 	for index, page := range pages {
-		document, err := renderDocument(builtView.Client, page.Props, page.Document, nil, "", fw)
+		document, err := renderDocument(builtView.Client, page.Props, page.Document, nil, "", fw, "")
 		if err != nil {
 			return nil, err
 		}
@@ -954,7 +1051,7 @@ func writeDevelopmentStaticDocuments(output string, builtView protocol.BuiltView
 	return documents, nil
 }
 
-func renderStaticPages(ctx context.Context, process *renderproc.Process, output string, builtView protocol.BuiltView, pages []protocol.GeneratedPage, workers int, limits protocol.RuntimeLimits, fw view.Framework) ([]protocol.Document, error) {
+func renderStaticPages(ctx context.Context, process *renderproc.Process, output string, builtView protocol.BuiltView, pages []protocol.GeneratedPage, workers int, limits protocol.RuntimeLimits, fw view.Framework, assetBase string) ([]protocol.Document, error) {
 	if len(pages) == 0 {
 		return nil, nil
 	}
@@ -980,7 +1077,7 @@ func renderStaticPages(ctx context.Context, process *renderproc.Process, output 
 				errorMu.Unlock()
 				continue
 			}
-			document, err := renderDocument(builtView.Client, page.Props, page.Document, collector.head, collector.body.String(), fw)
+			document, err := renderDocument(builtView.Client, page.Props, page.Document, collector.head, collector.body.String(), fw, assetBase)
 			if err != nil {
 				errorMu.Lock()
 				if firstErr == nil {
@@ -1061,8 +1158,8 @@ func (s *renderCollector) Body(body []byte) error {
 	return err
 }
 
-func renderDocument(assets protocol.AssetSet, props []byte, document protocol.DocumentAttributes, head []byte, body string, fw view.Framework) (string, error) {
-	shell, err := dochtml.NewShell(assets, fw)
+func renderDocument(assets protocol.AssetSet, props []byte, document protocol.DocumentAttributes, head []byte, body string, fw view.Framework, assetBase string) (string, error) {
+	shell, err := dochtml.NewShellWithBase(assets, fw, assetBase)
 	if err != nil {
 		return "", err
 	}

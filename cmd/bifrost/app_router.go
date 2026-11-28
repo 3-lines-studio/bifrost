@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"go/format"
@@ -46,8 +48,12 @@ type appRoute struct {
 	Alias        string
 	PageGo       bool
 	HasLoader    bool
+	HasStatic    bool
+	Mode         string
 	HasCache     bool
+	CacheIsConst bool
 	HasHead      bool
+	PropsTS      string
 	ErrorViews   []string
 	NotFoundView string
 	LoadingView  string
@@ -55,14 +61,16 @@ type appRoute struct {
 }
 
 type goDir struct {
-	Directory   string
-	Pattern     string
-	Params      []routeParam
-	ImportPath  string
-	Alias       string
-	Middleware  bool
-	Serve       bool
-	HTTPMethods []string
+	Directory    string
+	Pattern      string
+	Params       []routeParam
+	ImportPath   string
+	Alias        string
+	Middleware   bool
+	Serve        bool
+	Configure    bool
+	ConfigureErr bool
+	HTTPMethods  []string
 }
 
 var viewLayer = view.Default()
@@ -227,7 +235,8 @@ func prepareAppRouter(ctx context.Context, projectRoot, routeRoot string, render
 	if err := os.MkdirAll(generated, 0o755); err != nil {
 		return appRouter{}, err
 	}
-	if err := checkAppPackages(ctx, moduleDir, appPackagePaths(modulePath, routes, goDirs)); err != nil {
+	inspected, err := inspectAppPackages(ctx, moduleDir, appPackagePaths(modulePath, routes, goDirs))
+	if err != nil {
 		return appRouter{}, err
 	}
 	for index := range routes {
@@ -239,8 +248,38 @@ func prepareAppRouter(ctx context.Context, projectRoot, routeRoot string, render
 		} else {
 			routes[index].ImportPath = modulePath + "/" + filepath.ToSlash(routes[index].ImportPath)
 		}
-		routes[index].HasLoader = hasSymbol(ctx, moduleDir, routes[index].ImportPath, "Load")
-		routes[index].HasCache = hasSymbol(ctx, moduleDir, routes[index].ImportPath, "Cache")
+		pkg := inspected[routes[index].ImportPath]
+		routes[index].HasLoader = pkg.hasFunc("Load")
+		routes[index].HasStatic = pkg.hasFunc("Static")
+		if pkg.hasFunc("Cache") {
+			routes[index].HasCache = true
+		} else if _, ok := pkg.constString("Cache"); ok {
+			routes[index].HasCache = true
+			routes[index].CacheIsConst = true
+		}
+		if mode, ok := pkg.constString("Mode"); ok {
+			switch mode {
+			case "", "server", "static", "client":
+				routes[index].Mode = mode
+			default:
+				return appRouter{}, fmt.Errorf("bifrost: %s/page.go has unsupported Mode %q (use \"server\", \"static\", or \"client\")", routes[index].Directory, mode)
+			}
+		}
+		if routes[index].HasLoader && routes[index].HasStatic {
+			return appRouter{}, fmt.Errorf("bifrost: %s/page.go exports both Load and Static; keep one", routes[index].Directory)
+		}
+		if routes[index].HasLoader && (routes[index].Mode == "static" || routes[index].Mode == "client") {
+			return appRouter{}, fmt.Errorf("bifrost: %s/page.go exports Load with Mode %q", routes[index].Directory, routes[index].Mode)
+		}
+		if routes[index].HasStatic && routes[index].Mode == "client" {
+			return appRouter{}, fmt.Errorf("bifrost: %s/page.go exports Static with Mode \"client\"", routes[index].Directory)
+		}
+		if routes[index].Mode == "static" && !routes[index].HasStatic && len(routes[index].Params) > 0 {
+			return appRouter{}, fmt.Errorf("bifrost: dynamic static route %s requires a Static generator in page.go", routes[index].Directory)
+		}
+		if pkg != nil {
+			routes[index].PropsTS = pkg.LoadPropsTS
+		}
 	}
 	for index := range goDirs {
 		if goDirs[index].Directory == "." {
@@ -248,13 +287,18 @@ func prepareAppRouter(ctx context.Context, projectRoot, routeRoot string, render
 		} else {
 			goDirs[index].ImportPath = modulePath + "/" + filepath.ToSlash(goDirs[index].Directory)
 		}
-		goDirs[index].Middleware = hasSymbol(ctx, moduleDir, goDirs[index].ImportPath, "Middleware")
-		goDirs[index].Serve = hasSymbol(ctx, moduleDir, goDirs[index].ImportPath, "Serve")
-		if goDirs[index].Serve && goDirs[index].Directory != "." {
+		pkg := inspected[goDirs[index].ImportPath]
+		goDirs[index].Middleware = pkg.hasFunc("Middleware")
+		goDirs[index].Serve = pkg.hasFunc("Serve")
+		goDirs[index].Configure = pkg.hasFunc("Configure")
+		if pkg != nil {
+			goDirs[index].ConfigureErr = pkg.ConfigureReturnsError
+		}
+		if (goDirs[index].Serve || goDirs[index].Configure) && goDirs[index].Directory != "." {
 			return appRouter{}, fmt.Errorf("bifrost: server.go is only valid at the app root")
 		}
 		for _, method := range []string{"Get", "Post", "Put", "Patch", "Delete", "Head", "Options"} {
-			if hasSymbol(ctx, moduleDir, goDirs[index].ImportPath, method) {
+			if pkg.hasFunc(method) {
 				goDirs[index].HTTPMethods = append(goDirs[index].HTTPMethods, method)
 			}
 		}
@@ -285,17 +329,20 @@ func prepareAppRouter(ctx context.Context, projectRoot, routeRoot string, render
 	if err := writeViews(projectRoot, routeRoot, routes); err != nil {
 		return appRouter{}, err
 	}
+	if err := writeAppRouterTypes(projectRoot, routes); err != nil {
+		return appRouter{}, err
+	}
 	// A package that answers os.Args turns the app binary into a multi-command
 	// one: a cron job or a migration runs `./app <command>` instead of shipping a
 	// second binary.
 	commandsImport := ""
-	if hasSymbol(ctx, moduleDir, module.Root+"/commands", "Run") {
+	if moduleDir != "" && inspectDirForSymbol(filepath.Join(moduleDir, "commands"), "Run") {
 		commandsImport = module.Root + "/commands"
 	}
 	if err := writeAppRouterMain(projectRoot, generated, routes, goDirs, renderConcurrency, renderQueue, commandsImport); err != nil {
 		return appRouter{}, err
 	}
-	if err := writeAppRouterModule(generated, moduleDir); err != nil {
+	if err := prepareAppRouterModule(ctx, generated, moduleDir); err != nil {
 		return appRouter{}, err
 	}
 	if err := os.MkdirAll(filepath.Join(generated, "build"), 0o755); err != nil {
@@ -303,13 +350,6 @@ func prepareAppRouter(ctx context.Context, projectRoot, routeRoot string, render
 	}
 	if err := os.WriteFile(filepath.Join(generated, "build", "embed.placeholder"), nil, 0o644); err != nil {
 		return appRouter{}, err
-	}
-	command := exec.CommandContext(ctx, "go", "mod", "tidy")
-	command.Dir = generated
-	command.Stdout = os.Stdout
-	command.Stderr = os.Stderr
-	if err := command.Run(); err != nil {
-		return appRouter{}, fmt.Errorf("bifrost: prepare generated module: %w", err)
 	}
 	return appRouter{ProjectRoot: projectRoot, WorkDir: generated, Package: ".", Output: filepath.Join(generated, "build"), Executable: filepath.Join(projectRoot, ".bifrost", "bifrost-app"), RouteParams: routeParams(routes), Rows: goRouteRows(goDirs)}, nil
 }
@@ -558,13 +598,17 @@ func writeViews(projectRoot, routeRoot string, routes []appRoute) error {
 		if err != nil {
 			return err
 		}
-		name := fmt.Sprintf("page-%d%s", index, viewLayer.Extension())
+		ext := output.Ext
+		if ext == "" {
+			ext = viewLayer.Extension()
+		}
+		name := fmt.Sprintf("page-%d%s", index, ext)
 		if err := os.WriteFile(filepath.Join(views, name), []byte(output.Main), 0o644); err != nil {
 			return err
 		}
 		routes[index].View = ".bifrost/views/" + name
 		if output.Pending != "" {
-			pendingName := fmt.Sprintf("page-%d-pending%s", index, viewLayer.Extension())
+			pendingName := fmt.Sprintf("page-%d-pending%s", index, ext)
 			if err := os.WriteFile(filepath.Join(views, pendingName), []byte(output.Pending), 0o644); err != nil {
 				return err
 			}
@@ -944,35 +988,12 @@ func appPackagePaths(modulePath string, routes []appRoute, goDirs []goDir) []str
 }
 
 func checkAppPackages(ctx context.Context, dir string, importPaths []string) error {
-	seen := make(map[string]struct{}, len(importPaths))
-	unique := make([]string, 0, len(importPaths))
-	for _, importPath := range importPaths {
-		if _, ok := seen[importPath]; ok {
-			continue
-		}
-		seen[importPath] = struct{}{}
-		unique = append(unique, importPath)
-	}
-	if len(unique) == 0 {
-		return nil
-	}
-	command := exec.CommandContext(ctx, "go", append([]string{"list"}, unique...)...)
-	command.Dir = dir
-	output, err := command.CombinedOutput()
-	if err == nil {
-		return nil
-	}
-	return fmt.Errorf("bifrost: the app packages do not load: %s", strings.TrimSpace(string(output)))
-}
-
-func hasSymbol(ctx context.Context, dir, importPath, name string) bool {
-	command := exec.CommandContext(ctx, "go", "doc", importPath+"."+name)
-	command.Dir = dir
-	return command.Run() == nil
+	_, err := inspectAppPackages(ctx, dir, importPaths)
+	return err
 }
 
 func standardImports() string {
-	imports := "\t\"context\"\n\t\"errors\"\n\t\"log\"\n\t\"net/http\"\n\t\"os\"\n\t\"os/signal\"\n\t\"reflect\"\n\t\"strings\"\n"
+	imports := "\t\"context\"\n\t\"encoding/json\"\n\t\"errors\"\n\t\"log\"\n\t\"maps\"\n\t\"net/http\"\n\t\"os\"\n\t\"os/signal\"\n\t\"reflect\"\n\t\"strings\"\n"
 	return imports + "\t\"syscall\"\n\t\"time\"\n"
 }
 
@@ -988,14 +1009,24 @@ func paramsLiteral(params []routeParam) string {
 	return "map[string]any{" + strings.Join(values, ", ") + "}"
 }
 
-func writeRequestProps(loaders *strings.Builder, segments bool) {
-	loaders.WriteString("func requestPage(r *http.Request, params map[string]any, props any, fallbacks int) (any, error) {\n\tdata, ok := props.(bifrost.PageData)\n\tif !ok {\n\t\tdata = bifrost.PageData{Props: props}\n\t}\n\tvalues, err := requestProps(data.Props)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\tvalues[\"params\"] = params\n\tvalues[\"searchParams\"] = requestSearchParams(r)\n\tvalues[\"pathname\"] = r.URL.EscapedPath()\n\tdata.Props = values\n\tdata.ErrorFallbacks = fallbacks\n\treturn data, nil\n}\n\n")
-	loaders.WriteString("func requestProps(props any) (map[string]any, error) {\n\tif props == nil {\n\t\treturn map[string]any{}, nil\n\t}\n\tvalue := reflect.ValueOf(props)\n\tif value.Kind() != reflect.Map || value.Type().Key().Kind() != reflect.String {\n\t\treturn nil, errors.New(\"bifrost: a page loader must return a map with string keys, or bifrost.PageData with one\")\n\t}\n\tvalues := make(map[string]any, value.Len())\n\titer := value.MapRange()\n\tfor iter.Next() {\n\t\tvalues[iter.Key().String()] = iter.Value().Interface()\n\t}\n\treturn values, nil\n}\n\n")
+func writeRequestProps(loaders *strings.Builder, segments, staticPages bool) {
+	loaders.WriteString("func requestPage(r *http.Request, params map[string]any, props any, fallbacks int) (any, error) {\n\tdata, ok := props.(bifrost.PageData)\n\tif !ok {\n\t\tif ptr, isPtr := props.(*bifrost.PageData); isPtr && ptr != nil {\n\t\t\tdata = *ptr\n\t\t} else {\n\t\t\tdata = bifrost.PageData{Props: props}\n\t\t}\n\t}\n\tvalues, err := requestProps(data.Props)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\tvalues[\"params\"] = params\n\tvalues[\"searchParams\"] = requestSearchParams(r)\n\tvalues[\"pathname\"] = r.URL.EscapedPath()\n\tdata.Props = values\n\tdata.ErrorFallbacks = fallbacks\n\treturn data, nil\n}\n\n")
+	loaders.WriteString("func requestProps(props any) (map[string]any, error) {\n\tif props == nil {\n\t\treturn map[string]any{}, nil\n\t}\n\tif direct, ok := props.(map[string]any); ok {\n\t\treturn maps.Clone(direct), nil\n\t}\n\tif raw, ok := props.(bifrost.RawProps); ok {\n\t\tvar values map[string]any\n\t\tif err := json.Unmarshal(raw, &values); err != nil {\n\t\t\treturn nil, errors.New(\"bifrost: a page loader must return a map with string keys, a struct, or bifrost.PageData with one\")\n\t\t}\n\t\tif values == nil {\n\t\t\tvalues = map[string]any{}\n\t\t}\n\t\treturn values, nil\n\t}\n\tvalue := reflect.ValueOf(props)\n\tfor value.Kind() == reflect.Pointer {\n\t\tif value.IsNil() {\n\t\t\treturn map[string]any{}, nil\n\t\t}\n\t\tvalue = value.Elem()\n\t}\n\tif value.Kind() == reflect.Map && value.Type().Key().Kind() == reflect.String {\n\t\tvalues := make(map[string]any, value.Len())\n\t\titer := value.MapRange()\n\t\tfor iter.Next() {\n\t\t\tvalues[iter.Key().String()] = iter.Value().Interface()\n\t\t}\n\t\treturn values, nil\n\t}\n\tif value.Kind() == reflect.Struct {\n\t\tencoded, err := json.Marshal(props)\n\t\tif err != nil {\n\t\t\treturn nil, err\n\t\t}\n\t\tvar values map[string]any\n\t\tif err := json.Unmarshal(encoded, &values); err != nil {\n\t\t\treturn nil, errors.New(\"bifrost: a page loader must return a map with string keys, a struct, or bifrost.PageData with one\")\n\t\t}\n\t\tif values == nil {\n\t\t\tvalues = map[string]any{}\n\t\t}\n\t\treturn values, nil\n\t}\n\treturn nil, errors.New(\"bifrost: a page loader must return a map with string keys, a struct, or bifrost.PageData with one\")\n}\n\n")
 	loaders.WriteString("func requestSearchParams(r *http.Request) map[string]any {\n\tquery := r.URL.Query()\n\tvalues := make(map[string]any, len(query))\n\tfor key, items := range query {\n\t\tif len(items) == 1 {\n\t\t\tvalues[key] = items[0]\n\t\t\tcontinue\n\t\t}\n\t\tvalues[key] = items\n\t}\n\treturn values\n}\n\n")
+	if staticPages {
+		loaders.WriteString("func enrichStaticPages(pages []bifrost.StaticPage) ([]bifrost.StaticPage, error) {\n\tout := make([]bifrost.StaticPage, len(pages))\n\tfor i, page := range pages {\n\t\tvalues, err := requestProps(page.Props)\n\t\tif err != nil {\n\t\t\treturn nil, err\n\t\t}\n\t\tif _, ok := values[\"params\"]; !ok {\n\t\t\tvalues[\"params\"] = map[string]any{}\n\t\t}\n\t\tif _, ok := values[\"searchParams\"]; !ok {\n\t\t\tvalues[\"searchParams\"] = map[string]any{}\n\t\t}\n\t\tvalues[\"pathname\"] = page.Path\n\t\tpage.Props = values\n\t\tout[i] = page\n\t}\n\treturn out, nil\n}\n\n")
+	}
 	if !segments {
 		return
 	}
 	loaders.WriteString("func requestSegments(value string) []string {\n\tif value == \"\" {\n\t\treturn []string{}\n\t}\n\treturn strings.Split(value, \"/\")\n}\n\n")
+}
+
+func exactStaticPath(pattern string) string {
+	if pattern == "/{$}" {
+		return "/"
+	}
+	return strings.TrimSuffix(pattern, "/{$}")
 }
 
 func writePathValues(builder *strings.Builder, name, handler string, params []routeParam) string {
@@ -1030,10 +1061,28 @@ func writeAppRouterMain(root, generated string, routes []appRoute, goDirs []goDi
 	var loaders strings.Builder
 	hasNotFoundPage := false
 	hasSegments := false
+	hasStaticPages := false
 	for index, route := range routes {
 		if route.NotFoundPage {
 			hasNotFoundPage = true
 			fmt.Fprintf(&declarations, "\t\t\tbifrost.Server(%s, %s, loadNotFound).WithNavigation(),\n", strconv.Quote(route.Pattern), strconv.Quote(route.View))
+			continue
+		}
+		if route.Mode == "client" {
+			fmt.Fprintf(&declarations, "\t\t\tbifrost.Client(%s, %s),\n", strconv.Quote(route.Pattern), strconv.Quote(route.View))
+			continue
+		}
+		if route.HasStatic || route.Mode == "static" {
+			hasStaticPages = true
+			genName := fmt.Sprintf("generate%d", index)
+			if route.HasStatic {
+				importsByPath[route.ImportPath] = route.Alias
+				fmt.Fprintf(&loaders, "func %s(ctx context.Context) ([]bifrost.StaticPage, error) {\n\tpages, err := %s.Static(ctx)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\treturn enrichStaticPages(pages)\n}\n\n", genName, route.Alias)
+			} else {
+				exactPath := exactStaticPath(route.Pattern)
+				fmt.Fprintf(&loaders, "func %s(context.Context) ([]bifrost.StaticPage, error) {\n\treturn enrichStaticPages([]bifrost.StaticPage{{Path: %s}})\n}\n\n", genName, strconv.Quote(exactPath))
+			}
+			fmt.Fprintf(&declarations, "\t\t\tbifrost.Static(%s, %s, %s),\n", strconv.Quote(route.Pattern), strconv.Quote(route.View), genName)
 			continue
 		}
 		hasSegments = hasSegments || slices.ContainsFunc(route.Params, func(param routeParam) bool { return param.Segments })
@@ -1061,16 +1110,21 @@ func writeAppRouterMain(root, generated string, routes []appRoute, goDirs []goDi
 		}
 		cache := ""
 		if route.HasCache {
-			cache = ".WithCache(" + route.Alias + ".Cache())"
+			importsByPath[route.ImportPath] = route.Alias
+			if route.CacheIsConst {
+				cache = ".WithCache(" + route.Alias + ".Cache)"
+			} else {
+				cache = ".WithCache(" + route.Alias + ".Cache())"
+			}
 		}
 		fmt.Fprintf(&declarations, "\t\t\tbifrost.Server(%s, %s, %s).WithNavigation()%s,\n", strconv.Quote(route.Pattern), strconv.Quote(route.View), loader, cache)
 	}
 	if hasNotFoundPage {
 		fmt.Fprintf(&loaders, "func loadNotFound(r *http.Request) (any, error) {\n\treturn bifrost.PageData{Props: map[string]any{\"pathname\": r.URL.EscapedPath()}, Status: http.StatusNotFound}, nil\n}\n\n")
 	}
-	writeRequestProps(&loaders, hasSegments)
+	writeRequestProps(&loaders, hasSegments, hasStaticPages)
 	for _, directory := range goDirs {
-		if directory.Middleware || directory.Serve || len(directory.HTTPMethods) > 0 {
+		if directory.Middleware || directory.Serve || directory.Configure || len(directory.HTTPMethods) > 0 {
 			importsByPath[directory.ImportPath] = directory.Alias
 		}
 	}
@@ -1108,10 +1162,17 @@ func writeAppRouterMain(root, generated string, routes []appRoute, goDirs []goDi
 		}
 	}
 	serve := "return serve(ctx, redirectTrailingSlash(app.ResolveMarkdown(mux)))"
+	configureCall := ""
 	for _, directory := range goDirs {
 		if directory.Serve {
 			serve = "return " + directory.Alias + ".Serve(ctx, redirectTrailingSlash(app.ResolveMarkdown(mux)))"
-			break
+		}
+		if directory.Configure {
+			if directory.ConfigureErr {
+				configureCall = "\tif err := " + directory.Alias + ".Configure(&cfg); err != nil {\n\t\treturn err\n\t}\n"
+			} else {
+				configureCall = "\t" + directory.Alias + ".Configure(&cfg)\n"
+			}
 		}
 	}
 	commands := ""
@@ -1121,7 +1182,11 @@ func writeAppRouterMain(root, generated string, routes []appRoute, goDirs []goDi
 		// port. That is what makes `./app migrate` or a cron job cheap.
 		commands = "\tif len(os.Args) > 1 {\n\t\tctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)\n\t\tdefer stop()\n\t\thandled, err := appcommands.Run(ctx, os.Args[1:])\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\t\tif handled {\n\t\t\treturn nil\n\t\t}\n\t}\n"
 	}
-	source := "package main\n\nimport (\n" + standardImports() + "\n\t\"github.com/3-lines-studio/bifrost\"\n" + imports.String() + ")\n\n" + loaders.String() + pathValues.String() + "func main() {\n\tif err := run(); err != nil {\n\t\tlog.Fatal(err)\n\t}\n}\n\nfunc run() error {\n" + commands + "\tapp, err := bifrost.New(bifrost.Config{SourceRoot: " + strconv.Quote(root) + ", " + renderConfig + "Routes: []bifrost.Route{\n" + declarations.String() + "\t}})\n\tif err != nil {\n\t\treturn err\n\t}\n\tif bifrost.Building() {\n\t\treturn nil\n\t}\n\tctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)\n\tdefer stop()\n\tdefer func() {\n\t\tcloseCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)\n\t\tdefer cancel()\n\t\t_ = app.Close(closeCtx)\n\t}()\n\tpageMux := http.NewServeMux()\n\tif err := app.Register(pageMux); err != nil {\n\t\treturn err\n\t}\n\tmux := http.NewServeMux()\n" + registrations.String() + "\tmux.Handle(\"/\", pageMux)\n\t" + serve + "\n}\n\nfunc redirectTrailingSlash(next http.Handler) http.Handler {\n\treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tpath := r.URL.Path\n\t\tif len(path) < 2 || !strings.HasSuffix(path, \"/\") {\n\t\t\tnext.ServeHTTP(w, r)\n\t\t\treturn\n\t\t}\n\t\ttarget := *r.URL\n\t\ttarget.Path = strings.TrimSuffix(path, \"/\")\n\t\thttp.Redirect(w, r, target.String(), http.StatusPermanentRedirect)\n\t})\n}\n\nfunc serve(ctx context.Context, handler http.Handler) error {\n\treturn bifrost.Serve(ctx, handler)\n}"
+	newAppBlock := "\tapp, err := bifrost.New(bifrost.Config{SourceRoot: " + strconv.Quote(root) + ", " + renderConfig + "Routes: []bifrost.Route{\n" + declarations.String() + "\t}})\n"
+	if configureCall != "" {
+		newAppBlock = "\tcfg := bifrost.Config{SourceRoot: " + strconv.Quote(root) + ", " + renderConfig + "Routes: []bifrost.Route{\n" + declarations.String() + "\t}}\n" + configureCall + "\tapp, err := bifrost.New(cfg)\n"
+	}
+	source := "package main\n\nimport (\n" + standardImports() + "\n\t\"github.com/3-lines-studio/bifrost\"\n" + imports.String() + ")\n\n" + loaders.String() + pathValues.String() + "func main() {\n\tif err := run(); err != nil {\n\t\tlog.Fatal(err)\n\t}\n}\n\nfunc run() error {\n" + commands + newAppBlock + "\tif err != nil {\n\t\treturn err\n\t}\n\tif bifrost.Building() {\n\t\treturn nil\n\t}\n\tctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)\n\tdefer stop()\n\tdefer func() {\n\t\tcloseCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)\n\t\tdefer cancel()\n\t\t_ = app.Close(closeCtx)\n\t}()\n\tpageMux := http.NewServeMux()\n\tif err := app.Register(pageMux); err != nil {\n\t\treturn err\n\t}\n\tmux := http.NewServeMux()\n" + registrations.String() + "\tmux.Handle(\"/\", pageMux)\n\t" + serve + "\n}\n\nfunc redirectTrailingSlash(next http.Handler) http.Handler {\n\treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tpath := r.URL.Path\n\t\tif len(path) < 2 || !strings.HasSuffix(path, \"/\") {\n\t\t\tnext.ServeHTTP(w, r)\n\t\t\treturn\n\t\t}\n\t\ttarget := *r.URL\n\t\ttarget.Path = strings.TrimSuffix(path, \"/\")\n\t\thttp.Redirect(w, r, target.String(), http.StatusPermanentRedirect)\n\t})\n}\n\nfunc serve(ctx context.Context, handler http.Handler) error {\n\treturn bifrost.Serve(ctx, handler)\n}"
 	formatted, err := format.Source([]byte(source))
 	if err != nil {
 		return err
@@ -1134,31 +1199,31 @@ func writeAppRouterMain(root, generated string, routes []appRoute, goDirs []goDi
 	return os.WriteFile(path, formatted, 0o644)
 }
 
-func writeAppRouterModule(generated, userModuleDir string) error {
+func appRouterModuleBytes(userModuleDir string) ([]byte, error) {
 	version := bifrost.Version
 	bifrostModuleDir := ""
 	if developmentVersion(version) {
 		_, source, _, ok := runtime.Caller(0)
 		if !ok {
-			return errors.New("bifrost: cannot locate the development module")
+			return nil, errors.New("bifrost: cannot locate the development module")
 		}
 		bifrostModuleDir = filepath.Clean(filepath.Join(filepath.Dir(source), "..", ".."))
 		version = "v0.0.0"
 	}
 
 	var module strings.Builder
-	module.WriteString("module bifrost.local/app\n\ngo 1.25.0\n\nrequire github.com/3-lines-studio/bifrost ")
+	module.WriteString("module bifrost.local/app\n\ngo 1.27.0\n\nrequire github.com/3-lines-studio/bifrost ")
 	module.WriteString(version)
 	module.WriteString("\n")
 
 	if userModuleDir != "" {
 		data, err := os.ReadFile(filepath.Join(userModuleDir, "go.mod"))
 		if err != nil {
-			return err
+			return nil, err
 		}
 		fields := strings.Fields(string(data))
 		if len(fields) < 2 || fields[0] != "module" {
-			return fmt.Errorf("bifrost: cannot read module path from %s", filepath.Join(userModuleDir, "go.mod"))
+			return nil, fmt.Errorf("bifrost: cannot read module path from %s", filepath.Join(userModuleDir, "go.mod"))
 		}
 		userModulePath := fields[1]
 		if userModulePath == "github.com/3-lines-studio/bifrost" {
@@ -1178,7 +1243,55 @@ func writeAppRouterModule(generated, userModuleDir string) error {
 		module.WriteString(strconv.Quote(filepath.ToSlash(bifrostModuleDir)))
 		module.WriteString("\n")
 	}
-	return os.WriteFile(filepath.Join(generated, "go.mod"), []byte(module.String()), 0o644)
+	return []byte(module.String()), nil
+}
+
+func writeAppRouterModule(generated, userModuleDir string) error {
+	next, err := appRouterModuleBytes(userModuleDir)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(generated, "go.mod"), next, 0o644)
+}
+
+func prepareAppRouterModule(ctx context.Context, generated, userModuleDir string) error {
+	baseMod, err := appRouterModuleBytes(userModuleDir)
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	h.Write(baseMod)
+	if data, err := os.ReadFile(filepath.Join(generated, "main.go")); err == nil {
+		h.Write(data)
+	}
+	if userModuleDir != "" {
+		for _, name := range []string{"go.mod", "go.sum"} {
+			if data, err := os.ReadFile(filepath.Join(userModuleDir, name)); err == nil {
+				h.Write(data)
+			}
+		}
+	}
+	stamp := hex.EncodeToString(h.Sum(nil))
+	stampPath := filepath.Join(generated, ".modstamp")
+	if _, modErr := os.Stat(filepath.Join(generated, "go.mod")); modErr == nil {
+		if _, sumErr := os.Stat(filepath.Join(generated, "go.sum")); sumErr == nil {
+			if prev, err := os.ReadFile(stampPath); err == nil && string(prev) == stamp {
+				return nil
+			}
+		}
+	}
+	if err := os.WriteFile(filepath.Join(generated, "go.mod"), baseMod, 0o644); err != nil {
+		return err
+	}
+	command := exec.CommandContext(ctx, "go", "mod", "tidy")
+	command.Dir = generated
+	command.Stdout = os.Stdout
+	command.Stderr = os.Stderr
+	if err := command.Run(); err != nil {
+		return fmt.Errorf("bifrost: prepare generated module: %w", err)
+	}
+	_ = os.WriteFile(stampPath, []byte(stamp), 0o644)
+	return nil
 }
 
 func buildAppRouter(ctx context.Context, app appRouter, options builder.Options, buildExecutable bool) error {
@@ -1192,9 +1305,5 @@ func buildAppRouter(ctx context.Context, app appRouter, options builder.Options,
 	if !buildExecutable {
 		return nil
 	}
-	command := exec.CommandContext(ctx, "go", "build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w", "-o", app.Executable, app.Package)
-	command.Dir = app.WorkDir
-	command.Stdout = os.Stdout
-	command.Stderr = os.Stderr
-	return command.Run()
+	return compileBinary(ctx, app.WorkDir, app.Package, app.Executable, options.TargetOS, options.TargetArch)
 }

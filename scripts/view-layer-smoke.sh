@@ -22,24 +22,167 @@ cli="$tmp/bifrost"
 
 app="$tmp/app"
 "$cli" init --no-install --framework "$framework" "$app" >/dev/null
-mkdir -p "$app/app/other"
+mkdir -p "$app/app/other" "$app/app/bump"
+
+cat >"$app/app/page.go" <<'GO'
+package app
+
+import (
+	"net/http"
+	"sync/atomic"
+)
+
+var Counter atomic.Int64
+
+type HomeProps struct {
+	Name  string `json:"name"`
+	Count int64  `json:"count"`
+}
+
+func Load(r *http.Request) (HomeProps, error) {
+	return HomeProps{
+		Name:  r.URL.Query().Get("name"),
+		Count: Counter.Load(),
+	}, nil
+}
+GO
+
+cat >"$app/app/bump/route.go" <<'GO'
+package bump
+
+import (
+	"net/http"
+
+	"smoke.test/app/app"
+)
+
+func Post(w http.ResponseWriter, r *http.Request) {
+	app.Counter.Add(1)
+	w.WriteHeader(http.StatusNoContent)
+}
+GO
+
 case "$framework" in
   svelte)
-    printf '<script module>\n  export const metadata = { title: "Site", description: "Shared description" };\n</script>\n<script>\n  let { children } = $props();\n</script>\n\n<section>root-layout {@render children?.()}</section>\n' >"$app/app/layout.svelte"
-    printf '<script module>\n  export const metadata = { title: "Home" };\n</script>\n<script>\n  import { usePathname } from "virtual:bifrost/navigation";\n  let { name } = $props();\n  const pathname = usePathname();\n</script>\n\n<main data-path={pathname}>page {name}</main>\n' >"$app/app/page.svelte"
-    printf '<main>other-page</main>\n' >"$app/app/other/page.svelte"
+    cat >"$app/app/layout.svelte" <<'SVELTE'
+<script module>
+  export const metadata = { title: "Site", description: "Shared description" };
+</script>
+<script>
+  import { Link, usePathname } from "virtual:bifrost/navigation";
+  let { children } = $props();
+  let clicks = $state(0);
+</script>
+
+<section>
+  root-layout
+  <span id="layout-path">{usePathname()}</span>
+  <button id="layout-btn" onclick={() => clicks++}>Layout {clicks}</button>
+  <Link href="/">Home</Link>
+  <Link href="/other">Other</Link>
+  {@render children?.()}
+</section>
+SVELTE
+    cat >"$app/app/page.svelte" <<'SVELTE'
+<script module>
+  export const metadata = { title: "Home" };
+</script>
+<script>
+  import { Form, usePathname } from "virtual:bifrost/navigation";
+  let { name, count } = $props();
+</script>
+
+<main data-path={usePathname()}>
+  <h1>Home</h1>
+  <p>page {name}</p>
+  <p id="server-count">{count}</p>
+  <Form action="/bump" method="post"><button id="bump-btn">Bump</button></Form>
+</main>
+SVELTE
+    printf '<main><h1>Other</h1>other-page</main>\n' >"$app/app/other/page.svelte"
     printf '<main>root-not-found</main>\n' >"$app/app/not-found.svelte"
     ;;
   solid)
-    printf 'import type { JSX } from "solid-js";\n\nexport const metadata = { title: "Site", description: "Shared description" };\n\nexport function Layout(props: { children?: JSX.Element }) {\n  return <section>root-layout {props.children}</section>;\n}\n' >"$app/app/layout.tsx"
-    printf 'import { usePathname } from "virtual:bifrost/navigation";\n\nexport const metadata = { title: "Home" };\n\nexport default function Page(props: { name: string }) {\n  return <main data-path={usePathname()}>page {props.name}</main>;\n}\n' >"$app/app/page.tsx"
-    printf 'export default function Page() {\n  return <main>other-page</main>;\n}\n' >"$app/app/other/page.tsx"
+    cat >"$app/app/layout.tsx" <<'SOLID'
+import { createSignal } from "solid-js";
+import type { JSX } from "solid-js";
+import { Link, usePathname } from "virtual:bifrost/navigation";
+
+export const metadata = { title: "Site", description: "Shared description" };
+
+export function Layout(props: { children?: JSX.Element }) {
+  const [clicks, setClicks] = createSignal(0);
+  return (
+    <section>
+      root-layout
+      <span id="layout-path">{usePathname()}</span>
+      <button id="layout-btn" onClick={() => setClicks(c => c + 1)}>Layout {clicks()}</button>
+      <Link href="/">Home</Link>
+      <Link href="/other">Other</Link>
+      {props.children}
+    </section>
+  );
+}
+SOLID
+    cat >"$app/app/page.tsx" <<'SOLID'
+import { Form, usePathname } from "virtual:bifrost/navigation";
+
+export const metadata = { title: "Home" };
+
+export default function Page(props: { name: string; count: number }) {
+  return (
+    <main data-path={usePathname()}>
+      <h1>Home</h1>
+      <p>page {props.name}</p>
+      <p id="server-count">{props.count}</p>
+      <Form action="/bump" method="post"><button id="bump-btn">Bump</button></Form>
+    </main>
+  );
+}
+SOLID
+    printf 'export default function Page() {\n  return <main><h1>Other</h1>other-page</main>;\n}\n' >"$app/app/other/page.tsx"
     printf 'export function NotFound() {\n  return <main>root-not-found</main>;\n}\n' >"$app/app/not-found.tsx"
     ;;
   react)
-    printf 'import type { ReactNode } from "react";\n\nexport const metadata = { title: "Site", description: "Shared description" };\n\nexport function Layout({ children }: { children: ReactNode }) {\n  return <section>root-layout {children}</section>;\n}\n' >"$app/app/layout.tsx"
-    printf 'import { usePathname } from "virtual:bifrost/navigation";\n\nexport const metadata = { title: "Home" };\n\nexport default function Page({ name }: { name: string }) {\n  return <main data-path={usePathname()}>page {name}</main>;\n}\n' >"$app/app/page.tsx"
-    printf 'export default function Page() {\n  return <main>other-page</main>;\n}\n' >"$app/app/other/page.tsx"
+    cat >"$app/app/layout.tsx" <<'REACT'
+import { useState } from "react";
+import type { ReactNode } from "react";
+import { Link, usePathname } from "virtual:bifrost/navigation";
+
+export const metadata = { title: "Site", description: "Shared description" };
+
+export function Layout({ children }: { children: ReactNode }) {
+  const [clicks, setClicks] = useState(0);
+  const pathname = usePathname();
+  return (
+    <section>
+      root-layout
+      <span id="layout-path">{pathname}</span>
+      <button id="layout-btn" onClick={() => setClicks(c => c + 1)}>Layout {clicks}</button>
+      <Link href="/">Home</Link>
+      <Link href="/other">Other</Link>
+      {children}
+    </section>
+  );
+}
+REACT
+    cat >"$app/app/page.tsx" <<'REACT'
+import { Form, usePathname } from "virtual:bifrost/navigation";
+
+export const metadata = { title: "Home" };
+
+export default function Page({ name, count }: { name: string; count: number }) {
+  return (
+    <main data-path={usePathname()}>
+      <h1>Home</h1>
+      <p>page {name}</p>
+      <p id="server-count">{count}</p>
+      <Form action="/bump" method="post"><button id="bump-btn">Bump</button></Form>
+    </main>
+  );
+}
+REACT
+    printf 'export default function Page() {\n  return <main><h1>Other</h1>other-page</main>;\n}\n' >"$app/app/other/page.tsx"
     printf 'export function NotFound() {\n  return <main>root-not-found</main>;\n}\n' >"$app/app/not-found.tsx"
     ;;
 esac
@@ -57,6 +200,8 @@ MOD
 
 "$cli" build "$app" >"$tmp/build.log" 2>&1
 ! grep -q "IMPORT_IS_UNDEFINED" "$tmp/build.log"
+test -f "$app/.bifrost/types.d.ts"
+grep -q '"count": number' "$app/.bifrost/types.d.ts"
 port=$((18300 + RANDOM % 400))
 BIFROST_ADDR=127.0.0.1:$port "$app/.bifrost/bifrost-app" >"$tmp/server.log" 2>&1 &
 server_pid=$!
@@ -77,5 +222,45 @@ grep -Eq '<title[^>]*>Site</title>' "$tmp/other.html"
 test "$(curl -sS -o "$tmp/missing.html" -w '%{http_code}' "http://127.0.0.1:$port/nope")" = 404
 grep -q root-not-found "$tmp/missing.html"
 grep -q "page-0" "$tmp/root.html" || grep -q modulepreload "$tmp/root.html"
+
+chromium_bin="${CHROMIUM_PATH:-/usr/bin/chromium}"
+if [[ -x "$chromium_bin" ]]; then
+  SMOKE_ORIGIN="http://127.0.0.1:$port" CHROMIUM_PATH="$chromium_bin" bun -e '
+    import assert from "node:assert/strict";
+    import { chromium } from "playwright-core";
+    const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH, headless: true });
+    try {
+      const page = await browser.newPage();
+      const errors = [];
+      let documents = 0;
+      page.on("pageerror", err => errors.push(err.message));
+      page.on("request", req => { if (req.isNavigationRequest() && req.frame() === page.mainFrame()) documents++; });
+      await page.goto(process.env.SMOKE_ORIGIN + "/");
+      for (let i = 0; i < 40; i++) {
+        await page.locator("#layout-btn").click();
+        if ((await page.locator("#layout-btn").textContent())?.includes("Layout 1")) break;
+        await page.waitForTimeout(100);
+      }
+      assert.match(await page.locator("#layout-btn").textContent(), /Layout 1/);
+      assert.equal(await page.locator("#layout-path").textContent(), "/");
+      await page.locator("#bump-btn").click();
+      await page.waitForFunction(() => document.getElementById("server-count")?.textContent === "1");
+      assert.match(await page.locator("#layout-btn").textContent(), /Layout 1/);
+      await page.getByRole("link", { name: "Other", exact: true }).click();
+      await page.getByRole("heading", { name: "Other", exact: true }).waitFor();
+      assert.equal(await page.locator("#layout-path").textContent(), "/other");
+      assert.match(await page.locator("#layout-btn").textContent(), /Layout 1/);
+      await page.getByRole("link", { name: "Home", exact: true }).click();
+      await page.getByRole("heading", { name: "Home", exact: true }).waitFor();
+      assert.equal(await page.locator("#layout-path").textContent(), "/");
+      assert.match(await page.locator("#layout-btn").textContent(), /Layout 1/);
+      assert.equal(await page.locator("#server-count").textContent(), "1");
+      assert.equal(documents, 1);
+      assert.deepEqual(errors, []);
+    } finally {
+      await browser.close();
+    }
+  ' --cwd "$root"
+fi
 
 echo "$framework smoke passed"

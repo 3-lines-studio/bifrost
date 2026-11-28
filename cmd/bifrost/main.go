@@ -5,6 +5,9 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/3-lines-studio/bifrost"
@@ -65,6 +68,12 @@ func runBuild(args []string) error {
 	hostBun := flags.Bool("host-bun", true, "run the renderer with Bun from the host (default); the app shortens by about 105 MB")
 	embedBun := flags.Bool("embed-bun", false, "compile Bun into the app binary instead of using the host Bun")
 	viteConfig := flags.String("vite-config", "", "path to the Vite configuration file")
+	target := flags.String("target", "", "cross-build target (e.g. linux/amd64, linux/arm64)")
+	assetBase := flags.String("asset-base", "", "external CDN base URL for /_bifrost/dist/ assets (e.g. https://cdn.example.com)")
+	exportDir := flags.String("export", "", "export a Static/Client-only app to a static hosting directory")
+	ociOutput := flags.String("oci", "", "write a standalone OCI/Docker image archive tarball (no Docker required)")
+	ociRef := flags.String("oci-ref", "bifrost-app:latest", "image tag annotation for --oci")
+	ociBase := flags.String("oci-base", "", "base image for --oci (defaults to oven/bun:1-slim for host-Bun SSR, scratch otherwise)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -75,29 +84,117 @@ func runBuild(args []string) error {
 	if flags.NArg() > 1 {
 		return fmt.Errorf("build accepts one package path")
 	}
+	targetOS, targetArch, err := builder.ParseTarget(*target)
+	if err != nil {
+		return err
+	}
+	if *ociOutput != "" && targetOS == "" {
+		targetOS = "linux"
+		targetArch = runtime.GOARCH
+	}
 	var app *appRouter
-	options := builder.Options{Package: packagePath, Dir: *dir, Output: *output, StaticWorkers: *staticWorkers, SourceMaps: *sourceMaps, HostBun: *hostBun && !*embedBun, ViteConfig: *viteConfig, OnDescribe: func(description protocol.DescribeResult) {
-		printRouteTable(description, app.routeRows())
-	}, Version: bifrost.Version}
+	hasServerRoutes := false
+	options := builder.Options{
+		Package:       packagePath,
+		Dir:           *dir,
+		Output:        *output,
+		StaticWorkers: *staticWorkers,
+		SourceMaps:    *sourceMaps,
+		HostBun:       *hostBun && !*embedBun,
+		ViteConfig:    *viteConfig,
+		AssetBase:     *assetBase,
+		TargetOS:      targetOS,
+		TargetArch:    targetArch,
+		ExportDir:     *exportDir,
+		OnDescribe: func(description protocol.DescribeResult) {
+			printRouteTable(description, app.routeRows())
+			for _, route := range description.Spec.Routes {
+				if route.Kind == "server" {
+					hasServerRoutes = true
+				}
+			}
+		},
+		Version: bifrost.Version,
+	}
 	projectRoot, routeRoot, isAppRouter, err := appRouterRoots(*dir, packagePath)
 	if err != nil {
 		return err
 	}
 	useFramework(projectRoot)
+	ctx := context.Background()
+	binaryPath := ""
 	if isAppRouter {
-		prepared, err := prepareAppRouter(context.Background(), projectRoot, routeRoot, *renderConcurrency, *renderQueue)
+		prepared, err := prepareAppRouter(ctx, projectRoot, routeRoot, *renderConcurrency, *renderQueue)
 		if err != nil {
 			return err
 		}
 		app = &prepared
-		if err := buildAppRouter(context.Background(), prepared, options, true); err != nil {
+		buildExe := *exportDir == "" || *ociOutput != ""
+		if err := buildAppRouter(ctx, prepared, options, buildExe); err != nil {
 			return err
 		}
-	} else if err := builder.Build(context.Background(), options); err != nil {
-		return appRouterHint(projectRoot, err)
+		binaryPath = prepared.Executable
+	} else {
+		if err := builder.Build(ctx, options); err != nil {
+			return appRouterHint(projectRoot, err)
+		}
+		if *ociOutput != "" {
+			tempDir, err := os.MkdirTemp("", "bifrost-oci-bin-")
+			if err != nil {
+				return err
+			}
+			defer func() { _ = os.RemoveAll(tempDir) }()
+			binaryPath = filepath.Join(tempDir, "app")
+			if err := compileBinary(ctx, *dir, packagePath, binaryPath, targetOS, targetArch); err != nil {
+				return err
+			}
+		}
+	}
+	if *ociOutput != "" {
+		if err := builder.BuildOCI(ctx, builder.OCIOptions{
+			OutputPath: *ociOutput,
+			BinaryPath: binaryPath,
+			ImageRef:   *ociRef,
+			TargetOS:   targetOS,
+			TargetArch: targetArch,
+			BaseImage:  *ociBase,
+			NeedsBun:   hasServerRoutes && options.HostBun,
+		}); err != nil {
+			return err
+		}
 	}
 	_, _ = fmt.Fprintln(os.Stdout, "Bifrost build complete")
 	return nil
+}
+
+func compileBinary(ctx context.Context, dir, pkg, outputPath, targetOS, targetArch string) error {
+	command := exec.CommandContext(ctx, "go", "build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w", "-o", outputPath, pkg)
+	command.Dir = dir
+	command.Stdout = os.Stdout
+	command.Stderr = os.Stderr
+	if targetOS != "" && targetArch != "" {
+		command.Env = overrideEnv(os.Environ(), "CGO_ENABLED=0", "GOOS="+targetOS, "GOARCH="+targetArch)
+	}
+	return command.Run()
+}
+
+func overrideEnv(base []string, overrides ...string) []string {
+	keys := make(map[string]struct{}, len(overrides))
+	for _, entry := range overrides {
+		if k, _, ok := strings.Cut(entry, "="); ok {
+			keys[k] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		if k, _, ok := strings.Cut(entry, "="); ok {
+			if _, drop := keys[k]; drop {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	return append(out, overrides...)
 }
 
 type routeRow struct {

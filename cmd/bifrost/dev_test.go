@@ -47,3 +47,53 @@ func TestPruneStaleDevelopmentFilesRemovesUnlockedRuns(t *testing.T) {
 		}
 	}
 }
+
+func TestAppRouterViewStampTracksStructureAndExportsOnly(t *testing.T) {
+	t.Cleanup(func() { useFramework(t.TempDir()) })
+	root := t.TempDir()
+	page := filepath.Join(root, "page.tsx")
+	if err := os.WriteFile(page, []byte("export default function Page() { return <h1>A</h1> }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	first, err := appRouterViewStamp(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Editing JSX body without changing exports must keep stamp identical (Vite HMR handles it).
+	if err := os.WriteFile(page, []byte("export default function Page() { return <h1>B</h1> }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	second, err := appRouterViewStamp(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != second {
+		t.Fatalf("plain JSX edit changed App Router view stamp: %q != %q", first, second)
+	}
+	// Adding metadata export must change stamp so Go regenerates the view wrapper.
+	if err := os.WriteFile(page, []byte("export const metadata = { title: 'Hi' }\nexport default function Page() { return <h1>B</h1> }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	third, err := appRouterViewStamp(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if third == second {
+		t.Fatal("adding metadata export did not change App Router view stamp")
+	}
+	// Adding a new route page must also change stamp.
+	about := filepath.Join(root, "about", "page.tsx")
+	if err := os.MkdirAll(filepath.Dir(about), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(about, []byte("export default function Page() { return null }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fourth, err := appRouterViewStamp(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fourth == third {
+		t.Fatal("adding a new page did not change App Router view stamp")
+	}
+}

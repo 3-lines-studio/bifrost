@@ -49,7 +49,7 @@ func runDev(args []string) error {
 		return err
 	}
 	useFramework(projectRoot)
-	if isAppRouter {
+	if isAppRouter && *prepareOnly {
 		app, err := prepareAppRouter(context.Background(), projectRoot, routeRoot, 0, 0)
 		if err != nil {
 			return err
@@ -58,6 +58,8 @@ func runDev(args []string) error {
 		packagePath = app.Package
 		*dir = app.ProjectRoot
 		buildDir = app.WorkDir
+	} else if isAppRouter {
+		*dir = projectRoot
 	}
 	if *vitePort < 0 || *vitePort > 65535 {
 		return fmt.Errorf("invalid Vite port %d", *vitePort)
@@ -201,6 +203,17 @@ func runDev(args []string) error {
 	}
 
 	buildAndStart := func() error {
+		if isAppRouter {
+			useFramework(projectRoot)
+			app, err := prepareAppRouter(ctx, projectRoot, routeRoot, 0, 0)
+			if err != nil {
+				return err
+			}
+			router = &app
+			packagePath = app.Package
+			*dir = app.ProjectRoot
+			buildDir = app.WorkDir
+		}
 		options := builder.Options{Package: packagePath, Dir: buildDir, Development: true, SourceMaps: false, ViteConfig: *viteConfig, OnDescribe: func(description protocol.DescribeResult) {
 			printRouteTable(description, router.routeRows())
 			sourceRoot = description.SourceRoot
@@ -210,6 +223,7 @@ func runDev(args []string) error {
 		}, OnOutput: func(output string) { buildOutput = output }, Version: bifrost.Version}
 		if router != nil {
 			options.Output = router.Output
+			options.RouteParams = router.RouteParams
 		}
 		if err := builder.Build(ctx, options); err != nil {
 			return err
@@ -244,7 +258,18 @@ func runDev(args []string) error {
 	if err := buildAndStart(); err != nil {
 		return err
 	}
-	last, err := goTreeStamp(*dir)
+	watchStamp := func() (string, error) {
+		stamp, err := goTreeStamp(*dir)
+		if err != nil || !isAppRouter {
+			return stamp, err
+		}
+		routeStamp, err := appRouterViewStamp(routeRoot)
+		if err != nil {
+			return "", err
+		}
+		return stamp + "|" + routeStamp, nil
+	}
+	last, err := watchStamp()
 	if err != nil {
 		return err
 	}
@@ -262,7 +287,7 @@ func runDev(args []string) error {
 					continue
 				}
 			}
-			current, err := goTreeStamp(*dir)
+			current, err := watchStamp()
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "bifrost: watch:", err)
 				continue
@@ -430,4 +455,66 @@ func goTreeStamp(root string) (string, error) {
 		return nil
 	})
 	return fmt.Sprintf("%d:%d", latest, count), err
+}
+
+// appRouterViewStamp hashes the App Router view file structure and route-level
+// export signatures (default export, Head, metadata, generateMetadata). Regular
+// JSX/CSS edits do not change this stamp so Vite HMR handles them without
+// restarting the Go child, while adding/removing/renaming route views or
+// changing metadata exports triggers an automatic App Router rebuild.
+func appRouterViewStamp(routeRoot string) (string, error) {
+	absolute, err := filepath.Abs(routeRoot)
+	if err != nil {
+		return "", err
+	}
+	hasher := sha256.New()
+	err = filepath.WalkDir(absolute, func(filePath string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			switch entry.Name() {
+			case ".git", ".bifrost", "node_modules":
+				if filePath != absolute {
+					return filepath.SkipDir
+				}
+			}
+			if strings.HasPrefix(entry.Name(), "_") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := entry.Name()
+		if name != viewStyles.Page && !isRouteView(name) {
+			return nil
+		}
+		rel, err := filepath.Rel(absolute, filePath)
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(filePath)
+		if err != nil {
+			return err
+		}
+		flags := byte(0)
+		if defaultExportPattern.Match(data) {
+			flags |= 1
+		}
+		if headExportPattern.Match(data) {
+			flags |= 2
+		}
+		if metadataExportPattern.Match(data) {
+			flags |= 4
+		}
+		if generateMetadataExportPattern.Match(data) {
+			flags |= 8
+		}
+		hasher.Write([]byte(filepath.ToSlash(rel)))
+		hasher.Write([]byte{0, flags, '\n'})
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), nil
 }

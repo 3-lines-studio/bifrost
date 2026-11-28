@@ -134,14 +134,21 @@ func TestSolidViewAndMetadataModules(t *testing.T) {
 		t.Fatalf("Solid returned separate pending module")
 	}
 	for _, want := range []string{
-		`import { RouteProvider } from 'virtual:bifrost/navigation';`,
+		`import { RouteShell } from 'virtual:bifrost/navigation';`,
 		`import { Metadata as RouteMetadata } from './metadata.tsx';`,
-		`<Layout0 params={props.params}>{props.__bifrostNotFound ? <NotFound /> : <RoutePage {...props} />}</Layout0>`,
+		`export function layers(`,
+		`{ key: "layout.tsx", component: Layout0 }`,
 		`export function renderPage(`,
 		`export function renderPending(`,
 	} {
 		if !strings.Contains(out.Main, want) {
 			t.Fatalf("Solid ViewModule missing %q:\n%s", want, out.Main)
+		}
+	}
+	solidAPI := solid.NavigationAPI()
+	for _, want := range []string{`export function RouteShell(`, `export function Form(`, `export async function submit(`} {
+		if !strings.Contains(solidAPI, want) {
+			t.Fatalf("Solid NavigationAPI missing %q:\n%s", want, solidAPI)
 		}
 	}
 }
@@ -152,6 +159,23 @@ func TestSvelteViewNavigationAndMetadataModules(t *testing.T) {
 	moduleEnd := strings.Index(api, "</script>")
 	if moduleEnd < 0 || !strings.Contains(api[:moduleEnd], `import { getContext, setContext } from "svelte";`) {
 		t.Fatalf("Svelte NavigationAPI must import getContext in <script module>:\n%s", api)
+	}
+	for _, want := range []string{
+		`export { default as Link } from "./navigation-link.svelte";`,
+		`export { default as Form } from "./navigation-form.svelte";`,
+		`export { default as RouteShell } from "./navigation-shell.svelte";`,
+		`export function createShellState(`,
+		`export async function submit(`,
+	} {
+		if !strings.Contains(api, want) {
+			t.Fatalf("Svelte NavigationAPI missing %q:\n%s", want, api)
+		}
+	}
+	files := svelte.NavigationFiles()
+	for _, name := range []string{"navigation-api.svelte", "navigation-link.svelte", "navigation-form.svelte", "navigation-layer.svelte", "navigation-shell.svelte"} {
+		if files[name] == "" {
+			t.Fatalf("Svelte NavigationFiles missing %q", name)
+		}
 	}
 	meta := svelte.MetadataModule()
 	if !strings.Contains(meta, "const data = merge(values);") {
@@ -167,11 +191,20 @@ func TestSvelteViewNavigationAndMetadataModules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.Main, `<svelte:head>{@html head}</svelte:head>`) {
-		t.Fatalf("Svelte ViewModule missing svelte:head:\n%s", out.Main)
+	if out.Ext != ".ts" {
+		t.Fatalf("Svelte ViewModule Ext = %q, want .ts", out.Ext)
 	}
-	if !strings.Contains(out.Pending, `<RouteLoading />`) {
-		t.Fatalf("Svelte pending module missing RouteLoading:\n%s", out.Pending)
+	for _, want := range []string{
+		`export const Shell = RouteShell;`,
+		`export function renderHead()`,
+		`export function layers(`,
+		`{ key: "layout.svelte", component: Layout0 }`,
+		`export function renderPending(`,
+		`component: RouteLoading`,
+	} {
+		if !strings.Contains(out.Main, want) {
+			t.Fatalf("Svelte ViewModule missing %q:\n%s", want, out.Main)
+		}
 	}
 }
 

@@ -7,28 +7,23 @@ import (
 	"github.com/3-lines-studio/bifrost/internal/protocol"
 )
 
-// encodingPreference breaks ties between encodings the client accepts with the
-// same quality. Brotli beats gzip on text, so it goes first.
-var encodingPreference = []string{"br", "gzip"}
-
 // negotiateEncoding returns the representation to serve and its encoding name,
-// empty when the client has to take the identity artifact.
+// empty when the client has to take the identity artifact. It avoids heap
+// allocations on the hot request path.
 func negotiateEncoding(header string, identity protocol.FileRef, encoded map[string]protocol.FileRef) (protocol.FileRef, string) {
-	if len(encoded) == 0 {
+	if len(encoded) == 0 || header == "" {
 		return identity, ""
 	}
-	accepted := acceptedEncodings(header)
+	brQ, gzipQ := parseKnownEncodings(header)
 	best := ""
-	bestQuality := 0.0
-	for _, encoding := range encodingPreference {
-		if _, exists := encoded[encoding]; !exists {
-			continue
-		}
-		quality := accepted[encoding]
-		if quality > bestQuality {
-			best = encoding
-			bestQuality = quality
-		}
+	bestQ := 0.0
+	if _, ok := encoded["br"]; ok && brQ > bestQ {
+		best = "br"
+		bestQ = brQ
+	}
+	if _, ok := encoded["gzip"]; ok && gzipQ > bestQ {
+		best = "gzip"
+		bestQ = gzipQ
 	}
 	if best == "" {
 		return identity, ""
@@ -36,39 +31,70 @@ func negotiateEncoding(header string, identity protocol.FileRef, encoded map[str
 	return encoded[best], best
 }
 
-// acceptedEncodings maps an encoding to the quality the client assigned to it.
-// Encodings the client did not name fall back to the wildcard quality.
-func acceptedEncodings(header string) map[string]float64 {
-	accepted := make(map[string]float64, len(encodingPreference)+1)
-	wildcard := 0.0
-	for _, part := range strings.Split(header, ",") {
+// acceptsGzip reports whether an Accept-Encoding header accepts gzip with a
+// positive quality value, without heap allocations.
+func acceptsGzip(header string) bool {
+	if header == "" {
+		return false
+	}
+	_, gzipQ := parseKnownEncodings(header)
+	return gzipQ > 0
+}
+
+func parseKnownEncodings(header string) (brQ, gzipQ float64) {
+	brSeen := false
+	gzipSeen := false
+	wildQ := 0.0
+	rest := header
+	for rest != "" {
+		part, next, found := strings.Cut(rest, ",")
+		if found {
+			rest = next
+		} else {
+			rest = ""
+		}
 		token, quality := parseEncodingToken(part)
-		switch token {
-		case "":
+		switch {
+		case token == "":
 			continue
-		case "x-gzip":
-			accepted["gzip"] = quality
-		case "*":
-			wildcard = quality
-		default:
-			accepted[token] = quality
+		case strings.EqualFold(token, "br"):
+			brQ = quality
+			brSeen = true
+		case strings.EqualFold(token, "gzip") || strings.EqualFold(token, "x-gzip"):
+			gzipQ = quality
+			gzipSeen = true
+		case token == "*":
+			wildQ = quality
 		}
 	}
-	for _, encoding := range encodingPreference {
-		if _, exists := accepted[encoding]; !exists && wildcard > 0 {
-			accepted[encoding] = wildcard
-		}
+	if !brSeen && wildQ > 0 {
+		brQ = wildQ
 	}
-	return accepted
+	if !gzipSeen && wildQ > 0 {
+		gzipQ = wildQ
+	}
+	return brQ, gzipQ
 }
 
 func parseEncodingToken(part string) (string, float64) {
-	token, parameters, _ := strings.Cut(part, ";")
-	token = strings.ToLower(strings.TrimSpace(token))
+	token, parameters, hasParams := strings.Cut(part, ";")
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return "", 0
+	}
+	if !hasParams {
+		return token, 1.0
+	}
 	quality := 1.0
-	for _, parameter := range strings.Split(parameters, ";") {
-		name, value, found := strings.Cut(strings.TrimSpace(parameter), "=")
-		if !found || !strings.EqualFold(strings.TrimSpace(name), "q") {
+	for parameters != "" {
+		parameter, next, found := strings.Cut(parameters, ";")
+		if found {
+			parameters = next
+		} else {
+			parameters = ""
+		}
+		name, value, hasEq := strings.Cut(strings.TrimSpace(parameter), "=")
+		if !hasEq || !strings.EqualFold(strings.TrimSpace(name), "q") {
 			continue
 		}
 		parsed, err := strconv.ParseFloat(strings.TrimSpace(value), 64)

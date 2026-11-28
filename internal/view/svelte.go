@@ -38,43 +38,48 @@ func (Svelte) EntryFiles(id string) (string, string) {
 }
 
 func (Svelte) MountEntry(source string) string {
-	return "import { mount } from 'svelte';\nimport Page from " + source + ";\nconst root=document.getElementById('app'); if(!root) throw new Error('missing #app'); mount(Page, { target: root, props: {} });\n"
+	return "import { mount } from 'svelte';\nimport * as M from " + source + ";\nconst root=document.getElementById('app'); if(!root) throw new Error('missing #app'); if(typeof Reflect.get(M,'layers')==='function'){const props={pathname:location.pathname,params:{},searchParams:{}};mount(Reflect.get(M,'Shell'),{target:root,props:{state:{layers:Reflect.get(M,'layers')(props,location.pathname),props}}});}else{mount(M.default,{target:root,props:{}});}\n"
 }
 
 func (Svelte) HydrateEntry(source string) string {
-	return "import { hydrate } from 'svelte';\nimport Page from " + source + ";\nconst node=document.getElementById('__BIFROST_PROPS__'); const props=node?.textContent ? JSON.parse(node.textContent) : {}; const root=document.getElementById('app'); if(!root) throw new Error('missing #app'); hydrate(Page, { target: root, props });\n"
+	return "import { hydrate } from 'svelte';\nimport * as M from " + source + ";\nconst node=document.getElementById('__BIFROST_PROPS__'); const props=node?.textContent ? JSON.parse(node.textContent) : {}; const root=document.getElementById('app'); if(!root) throw new Error('missing #app'); if(typeof Reflect.get(M,'layers')==='function'){hydrate(Reflect.get(M,'Shell'),{target:root,props:{state:{layers:Reflect.get(M,'layers')(props,props.pathname),props}}});}else{hydrate(M.default,{target:root,props});}\n"
 }
 
 func (Svelte) ServerEntry(source string) string {
-	return "import { render as renderComponent } from 'svelte/server';\nimport Page from " + source + ";\nexport async function render(props) { const result = await renderComponent(Page, { props }); const html = result?.body ?? ''; const head = result?.head ?? ''; const bytes = new TextEncoder().encode(html); const body = new ReadableStream({ start(controller) { controller.enqueue(bytes); controller.close(); } }); return { head, body }; }\n"
+	return "import { render as renderComponent } from 'svelte/server';\nimport * as M from " + source + ";\nexport async function render(props, _signal, options) { const renderHead = Reflect.get(M, 'renderHead'); const metaHead = typeof renderHead === 'function' ? await renderHead(props) : ''; const layers = Reflect.get(M, 'layers'); if (options?.headOnly && typeof renderHead === 'function') { const body = new ReadableStream({ start(controller) { controller.close(); } }); return { head: metaHead, body }; } const result = typeof layers === 'function' ? await renderComponent(Reflect.get(M, 'Shell'), { props: { state: { layers: layers(props, props.pathname), props } } }) : await renderComponent(M.default, { props }); const html = result?.body ?? ''; const head = metaHead + (result?.head ?? ''); const bytes = new TextEncoder().encode(html); const body = new ReadableStream({ start(controller) { controller.enqueue(bytes); controller.close(); } }); return { head, body }; }\n"
 }
 
 func (Svelte) NavigationRuntime() string {
-	return `import { flushSync, hydrate, mount, unmount } from "svelte";
+	return `import { flushSync, hydrate } from "svelte";
+import { createShellState } from "./navigation-api.svelte";
 
 const runtime = {
-  hydrate(app, view, props) {
-    let component = hydrate(view.default, { target: app, props });
+  hydrate(app, view, props, pathname) {
+    const state = createShellState({ layers: view.layers(props, pathname), props });
+    hydrate(view.Shell, { target: app, props: { state } });
     return {
       render(tree) {
-        unmount(component);
-        app.replaceChildren();
-        flushSync(() => {});
-        component = mount(tree.component, { target: app, props: tree.props });
+        flushSync(() => {
+          state.layers = tree.layers;
+          state.props = tree.props;
+        });
       },
       pending(tree) {
-        this.render(tree);
+        flushSync(() => {
+          state.layers = tree.layers;
+          state.props = tree.props;
+        });
       },
     };
   },
-  page(view, props) {
-    return { component: view.default, props };
+  page(view, props, pathname) {
+    return { layers: view.layers(props, pathname), props };
   },
   render(root, tree) {
     root.render(tree);
   },
-  pending(root, view, props) {
-    root.pending({ component: view.renderPending, props });
+  pending(root, view, props, pathname) {
+    root.pending({ layers: view.renderPending(props, pathname), props });
   },
 };
 `
@@ -85,6 +90,9 @@ func (Svelte) NavigationAPIFile() string { return "navigation-api.svelte" }
 func (Svelte) NavigationAPI() string {
 	return `<script module>
   import { getContext, setContext } from "svelte";
+  export { default as Link } from "./navigation-link.svelte";
+  export { default as Form } from "./navigation-form.svelte";
+  export { default as RouteShell } from "./navigation-shell.svelte";
 
   const routeKey = Symbol.for("bifrost.route");
 
@@ -92,6 +100,11 @@ func (Svelte) NavigationAPI() string {
 
   export function setRouter(value) {
     router = value;
+  }
+
+  export function createShellState(initial) {
+    let state = $state(initial);
+    return state;
   }
 
   export async function navigate(href) {
@@ -107,6 +120,53 @@ func (Svelte) NavigationAPI() string {
   export async function refresh() {
     if (!router) throw new Error("Bifrost navigation requires a mounted App Router app");
     await router.refresh();
+  }
+
+  export async function submit(target, options = {}) {
+    const form = typeof HTMLFormElement !== "undefined" && target instanceof HTMLFormElement ? target : undefined;
+    const action = options.action ?? form?.getAttribute("action") ?? location.pathname + location.search;
+    const method = (options.method ?? form?.getAttribute("method") ?? "post").toUpperCase();
+    const data = form ? new FormData(form) : target;
+    const url = new URL(action, location.href);
+    if (method === "GET") {
+      const params = new URLSearchParams();
+      for (const [key, value] of data.entries()) {
+        if (typeof value === "string") params.append(key, value);
+      }
+      url.search = params.toString();
+      if (options.replace) await replace(url.href);
+      else await navigate(url.href);
+      const synthetic = new Response(null, { status: 200 });
+      options.onSuccess?.(synthetic);
+      return synthetic;
+    }
+    form?.setAttribute("data-bifrost-pending", "true");
+    form?.setAttribute("aria-busy", "true");
+    try {
+      const response = await fetch(url.href, {
+        method,
+        body: data,
+        credentials: "same-origin",
+      });
+      if (response.redirected) {
+        if (options.replace) await replace(response.url);
+        else await navigate(response.url);
+      } else if (response.ok) {
+        await refresh();
+      }
+      if (response.ok || response.redirected) {
+        options.onSuccess?.(response);
+      } else {
+        options.onError?.(response);
+      }
+      return response;
+    } catch (error) {
+      options.onError?.(error);
+      throw error;
+    } finally {
+      form?.removeAttribute("data-bifrost-pending");
+      form?.removeAttribute("aria-busy");
+    }
   }
 
   export function useRoute() {
@@ -147,59 +207,90 @@ func (Svelte) NavigationAPI() string {
 <script>
   let { pathname = "", params = {}, searchParams = {}, children } = $props();
 
-  setContext(routeKey, { pathname, params, searchParams });
+  setContext(routeKey, {
+    get pathname() { return pathname; },
+    get params() { return params; },
+    get searchParams() { return searchParams; },
+  });
 </script>
 
 {@render children?.()}
 `
 }
 
+func (s Svelte) NavigationFiles() map[string]string {
+	return map[string]string{
+		s.NavigationAPIFile():     s.NavigationAPI(),
+		"navigation-link.svelte":  svelteLinkComponent,
+		"navigation-form.svelte":  svelteFormComponent,
+		"navigation-layer.svelte": svelteLayerComponent,
+		"navigation-shell.svelte": svelteShellComponent,
+	}
+}
+
+const svelteLinkComponent = `<script>
+  let { href, children, ...rest } = $props();
+</script>
+
+<a {href} {...rest}>{@render children?.()}</a>
+`
+
+const svelteFormComponent = `<script>
+  import { submit } from "./navigation-api.svelte";
+
+  let { action, method = "post", replace = false, onSuccess, onError, onsubmit, children, ...rest } = $props();
+
+  function handleSubmit(event) {
+    onsubmit?.(event);
+    if (event.defaultPrevented) return;
+    event.preventDefault();
+    void submit(event.currentTarget, { action, method, replace, onSuccess, onError });
+  }
+</script>
+
+<form {action} {method} onsubmit={handleSubmit} {...rest}>{@render children?.()}</form>
+`
+
+const svelteLayerComponent = `<script>
+  import Self from "./navigation-layer.svelte";
+
+  let { layers, index = 0, props } = $props();
+  let current = $derived(layers[index]);
+</script>
+
+{#if current}
+  {#key current.key}
+    {#if index + 1 < layers.length}
+      {@const Wrapper = current.component}
+      <Wrapper params={props.params}>
+        <Self {layers} index={index + 1} {props} />
+      </Wrapper>
+    {:else}
+      {@const Leaf = current.component}
+      {#if current.leafProps}
+        <Leaf {...current.leafProps(props)} />
+      {:else}
+        <Leaf {...props} />
+      {/if}
+    {/if}
+  {/key}
+{/if}
+`
+
+const svelteShellComponent = `<script>
+  import RouteProvider from "./navigation-api.svelte";
+  import Layer from "./navigation-layer.svelte";
+
+  let { state } = $props();
+</script>
+
+<RouteProvider pathname={state.props.pathname} params={state.props.params} searchParams={state.props.searchParams}>
+  <Layer layers={state.layers} index={0} props={state.props} />
+</RouteProvider>
+`
+
 func (Svelte) MetadataModule() string {
-	return `type Dict = Record<string, unknown>;
-
-const metadataKeys = ['title', 'description', 'keywords', 'alternates', 'robots', 'openGraph'];
-const alternatesKeys = ['canonical'];
-const robotsKeys = ['index', 'follow'];
-const openGraphKeys = ['title', 'description', 'url', 'images'];
-
-function record(value: unknown, where: string, keys: string[]): Dict {
-	if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('bifrost: ' + where + ' must be an object');
-	const result = value as Dict;
-	for (const key of Object.keys(result)) {
-		if (result[key] === undefined) continue;
-		if (!keys.includes(key)) throw new Error('bifrost: unsupported ' + where + ' key "' + key + '"; supported keys: ' + keys.join(', '));
-	}
-	return result;
-}
-
-function text(value: unknown, where: string): string {
-	if (typeof value !== 'string') throw new Error('bifrost: ' + where + ' must be a string');
-	return value;
-}
-
-function flag(value: unknown, where: string): boolean {
-	if (typeof value !== 'boolean') throw new Error('bifrost: ' + where + ' must be a boolean');
-	return value;
-}
-
-function list(value: unknown, where: string): string[] {
-	if (typeof value === 'string') return [value];
-	if (Array.isArray(value) && value.every(item => typeof item === 'string')) return value as string[];
-	throw new Error('bifrost: ' + where + ' must be a string or an array of strings');
-}
-
-function merge(values: unknown[]): Dict {
-	const merged: Dict = {};
-	for (const value of values) {
-		if (value === undefined) continue;
-		const source = record(value, 'metadata', metadataKeys);
-		for (const key of Object.keys(source)) {
-			if (source[key] !== undefined) merged[key] = source[key];
-		}
-	}
-	return merged;
-}
-
+	return metadataCoreTS + `
 function tag(name: string, attributes: Record<string, string>): string {
 	let result = '<' + name;
 	for (const [key, value] of Object.entries(attributes)) {
@@ -253,85 +344,55 @@ func (Svelte) SupportedVersion(version string) bool {
 }
 
 func (Svelte) ViewModule(spec Spec) (ViewOutput, error) {
-	main, err := svelteView(spec, false)
-	if err != nil {
-		return ViewOutput{}, err
+	var out strings.Builder
+	out.WriteString("import { RouteShell")
+	if len(spec.Errors) > 0 {
+		out.WriteString(", refresh")
 	}
-	output := ViewOutput{Main: main}
-	if spec.Loading != nil {
-		pending, err := svelteView(spec, true)
-		if err != nil {
-			return ViewOutput{}, err
-		}
-		output.Pending = pending
-	}
-	return output, nil
-}
-
-func svelteView(spec Spec, pending bool) (string, error) {
-	var script strings.Builder
-	script.WriteString("<script>\n")
-	if !pending && len(spec.Metadata) > 0 {
-		script.WriteString("  import { renderMetadata } from './" + Svelte{}.Names().Metadata + "';\n")
+	out.WriteString(" } from 'virtual:bifrost/navigation';\n")
+	if len(spec.Metadata) > 0 {
+		out.WriteString("import { renderMetadata } from './" + Svelte{}.Names().Metadata + "';\n")
 		for _, source := range spec.Metadata {
-			fmt.Fprintf(&script, "  import { %s as %s } from %s;\n", source.Name, source.As, strconv.Quote(source.Path))
+			fmt.Fprintf(&out, "import { %s as %s } from %s;\n", source.Name, source.As, strconv.Quote(source.Path))
 		}
 	}
-	if !pending {
-		script.WriteString("  import RoutePage from " + strconv.Quote(spec.Page.Path) + ";\n")
-	} else {
-		script.WriteString("  import RouteLoading from " + strconv.Quote(spec.Loading.Path) + ";\n")
-	}
+	out.WriteString("import RoutePage from " + strconv.Quote(spec.Page.Path) + ";\n")
 	for _, wrapper := range spec.Wrappers {
-		script.WriteString("  import " + wrapper.As + " from " + strconv.Quote(wrapper.Path) + ";\n")
+		out.WriteString("import " + wrapper.As + " from " + strconv.Quote(wrapper.Path) + ";\n")
 	}
-	if !pending {
-		for _, errorView := range spec.Errors {
-			script.WriteString("  import " + errorView.As + " from " + strconv.Quote(errorView.Path) + ";\n")
-		}
-		if spec.NotFound != nil {
-			script.WriteString("  import NotFound from " + strconv.Quote(spec.NotFound.Path) + ";\n")
-		}
+	for _, errorView := range spec.Errors {
+		out.WriteString("import " + errorView.As + " from " + strconv.Quote(errorView.Path) + ";\n")
 	}
-	script.WriteString("  import RouteProvider, { refresh } from 'virtual:bifrost/navigation';\n")
-	if !pending && len(spec.Errors) > 0 {
-		script.WriteString("  const reset = () => void refresh();\n")
+	if spec.NotFound != nil {
+		out.WriteString("import NotFound from " + strconv.Quote(spec.NotFound.Path) + ";\n")
 	}
-	script.WriteString("  let props = $props();\n")
-	if !pending && len(spec.Metadata) > 0 {
-		script.WriteString("  const head = renderMetadata([" + metadataValues(spec.Metadata) + "]);\n")
+	if spec.Loading != nil {
+		out.WriteString("import RouteLoading from " + strconv.Quote(spec.Loading.Path) + ";\n")
 	}
-	script.WriteString("</script>\n\n")
-
-	var markup strings.Builder
-	if !pending && len(spec.Metadata) > 0 {
-		markup.WriteString("<svelte:head>{@html head}</svelte:head>\n")
-	}
-	body := "<RoutePage {...props} />"
-	switch {
-	case pending:
-		body = "<RouteLoading />"
-	case spec.NotFoundPage:
-		body = "<RoutePage />"
-	}
-	if !pending {
-		for index := range spec.Errors {
-			body = "{#if props.__bifrostError && props.__bifrostErrorLevel === " + strconv.Itoa(index) + "}<" + spec.Errors[index].As + " error={new Error(String(props.__bifrostError))} reset={reset} />{:else}" + body + "{/if}"
-		}
-		if spec.NotFound != nil {
-			body = "{#if props.__bifrostNotFound}<NotFound />{:else}" + body + "{/if}"
+	out.WriteString("export const Shell = RouteShell;\n")
+	if len(spec.Metadata) > 0 {
+		if spec.MetadataUsesProps {
+			out.WriteString("export async function renderHead(props: Record<string, unknown>) {\n  return renderMetadata([" + metadataValues(spec.Metadata) + "]);\n}\n")
+		} else {
+			out.WriteString("export function renderHead() {\n  return renderMetadata([" + metadataValues(spec.Metadata) + "]);\n}\n")
 		}
 	}
-	if len(spec.Wrappers) > 0 {
-		nested := body
-		for index := len(spec.Wrappers) - 1; index >= 0; index-- {
-			wrapper := spec.Wrappers[index]
-			markup.WriteString("{#snippet wrapper" + strconv.Itoa(index) + "()}" + nested + "{/snippet}\n")
-			nested = "<" + wrapper.As + " params={props.params}>{@render wrapper" + strconv.Itoa(index) + "()}</" + wrapper.As + ">"
-		}
-		body = nested
+	wrappersCode := buildWrapperLayers(spec.Wrappers)
+	leafCode := buildLeafLayer(spec, false)
+	out.WriteString("export function layers(props: Record<string, unknown>, pageKey?: string) {\n")
+	out.WriteString("  const key = pageKey ?? String(props.pathname ?? '');\n")
+	out.WriteString("  const list: Array<{ key: string; component: any; leafProps?: (p: Record<string, unknown>) => Record<string, unknown> }> = [\n")
+	out.WriteString(wrappersCode)
+	out.WriteString("  ];\n")
+	out.WriteString(leafCode)
+	out.WriteString("  return list;\n}\n")
+	if spec.Loading != nil {
+		out.WriteString("export function renderPending(props: Record<string, unknown>, pageKey?: string) {\n")
+		out.WriteString("  const key = pageKey ?? String(props.pathname ?? '');\n")
+		out.WriteString("  return [\n")
+		out.WriteString(wrappersCode)
+		out.WriteString("    { key: 'loading:' + key, component: RouteLoading, leafProps: () => ({}) },\n")
+		out.WriteString("  ];\n}\n")
 	}
-	body = "<RouteProvider pathname={props.pathname} params={props.params} searchParams={props.searchParams}>" + body + "</RouteProvider>"
-	markup.WriteString(body + "\n")
-	return script.String() + markup.String(), nil
+	return ViewOutput{Main: out.String(), Ext: ".ts"}, nil
 }

@@ -45,6 +45,11 @@ type RemoteError struct{ Message string }
 
 func (e *RemoteError) Error() string { return e.Message }
 
+// RenderOptions customizes a single render call.
+type RenderOptions struct {
+	HeadOnly bool
+}
+
 // Sink receives ordered renderer output.
 type Sink interface {
 	Head([]byte) error
@@ -60,8 +65,9 @@ type child struct {
 }
 
 type pooledConn struct {
-	conn   net.Conn
-	reader *bufio.Reader
+	conn    net.Conn
+	reader  *bufio.Reader
+	payload []byte
 }
 
 // Process is one long-lived renderer executable reached over a Unix socket with
@@ -215,6 +221,10 @@ func rendererSocket() (string, error) {
 }
 
 func encodeRenderRequest(entry string, props json.RawMessage) ([]byte, error) {
+	return encodeRenderRequestWithOptions(entry, props, RenderOptions{})
+}
+
+func encodeRenderRequestWithOptions(entry string, props json.RawMessage, options RenderOptions) ([]byte, error) {
 	quoted, err := json.Marshal(entry)
 	if err != nil {
 		return nil, err
@@ -222,12 +232,19 @@ func encodeRenderRequest(entry string, props json.RawMessage) ([]byte, error) {
 	if len(props) == 0 {
 		props = emptyPayloadProps
 	}
-	body := make([]byte, 0, len(quoted)+len(props)+20)
+	extra := 20
+	if options.HeadOnly {
+		extra += 16
+	}
+	body := make([]byte, 0, len(quoted)+len(props)+extra)
 	body = append(body, 0, 0, 0, 0)
 	body = append(body, `{"entry":`...)
 	body = append(body, quoted...)
 	body = append(body, `,"props":`...)
 	body = append(body, props...)
+	if options.HeadOnly {
+		body = append(body, `,"headOnly":true`...)
+	}
 	body = append(body, '}')
 	binary.BigEndian.PutUint32(body, uint32(len(body)-4))
 	return body, nil
@@ -235,8 +252,13 @@ func encodeRenderRequest(entry string, props json.RawMessage) ([]byte, error) {
 
 // Render sends the request and streams frames into sink. A transport failure
 // drops the connection, so the next render dials again.
-func (p *Process) Render(ctx context.Context, entry string, props json.RawMessage, sink Sink) (err error) {
-	request, err := encodeRenderRequest(entry, props)
+func (p *Process) Render(ctx context.Context, entry string, props json.RawMessage, sink Sink) error {
+	return p.RenderWithOptions(ctx, entry, props, sink, RenderOptions{})
+}
+
+// RenderWithOptions sends the request with options and streams frames into sink.
+func (p *Process) RenderWithOptions(ctx context.Context, entry string, props json.RawMessage, sink Sink, options RenderOptions) (err error) {
+	request, err := encodeRenderRequestWithOptions(entry, props, options)
 	if err != nil {
 		return fmt.Errorf("encode render request: %w", err)
 	}
@@ -251,6 +273,10 @@ func (p *Process) Render(ctx context.Context, entry string, props json.RawMessag
 			healthy = false
 		}
 		if healthy {
+			// Cap retained read buffer so a single large frame doesn't pin memory.
+			if cap(conn.payload) > 256<<10 {
+				conn.payload = nil
+			}
 			p.release(conn)
 			return
 		}
@@ -261,7 +287,6 @@ func (p *Process) Render(ctx context.Context, entry string, props json.RawMessag
 	}
 
 	sawHead := false
-	var payload []byte
 	var header [5]byte
 	for {
 		if _, err := io.ReadFull(conn.reader, header[:]); err != nil {
@@ -271,12 +296,12 @@ func (p *Process) Render(ctx context.Context, entry string, props json.RawMessag
 		if size > maxWireFrameBytes {
 			return &UnavailableError{Err: fmt.Errorf("renderer frame exceeds %d bytes", maxWireFrameBytes)}
 		}
-		if cap(payload) < size {
-			payload = make([]byte, size)
+		if cap(conn.payload) < size {
+			conn.payload = make([]byte, size)
 		} else {
-			payload = payload[:size]
+			conn.payload = conn.payload[:size]
 		}
-		if _, err := io.ReadFull(conn.reader, payload); err != nil {
+		if _, err := io.ReadFull(conn.reader, conn.payload); err != nil {
 			return unavailableOrCanceled(ctx, fmt.Errorf("read renderer frame payload: %w", err))
 		}
 		switch header[0] {
@@ -285,14 +310,14 @@ func (p *Process) Render(ctx context.Context, entry string, props json.RawMessag
 				return errors.New("renderer sent duplicate head frame")
 			}
 			sawHead = true
-			if err := sink.Head(payload); err != nil {
+			if err := sink.Head(conn.payload); err != nil {
 				return err
 			}
 		case frameBody:
 			if !sawHead {
 				return errors.New("renderer sent body before head")
 			}
-			if err := sink.Body(payload); err != nil {
+			if err := sink.Body(conn.payload); err != nil {
 				return err
 			}
 		case frameDone:
@@ -305,7 +330,7 @@ func (p *Process) Render(ctx context.Context, entry string, props json.RawMessag
 			healthy = true
 			return nil
 		case frameError:
-			return &RemoteError{Message: string(payload)}
+			return &RemoteError{Message: string(conn.payload)}
 		default:
 			return &UnavailableError{Err: fmt.Errorf("unknown renderer frame type %d", header[0])}
 		}

@@ -120,7 +120,11 @@ func (b *Bridge) Recover() {
 }
 
 func (b *Bridge) Render(ctx context.Context, entry string, props json.RawMessage, sink Sink) error {
-	request, err := encodeRenderRequest(entry, props)
+	return b.RenderWithOptions(ctx, entry, props, sink, RenderOptions{})
+}
+
+func (b *Bridge) RenderWithOptions(ctx context.Context, entry string, props json.RawMessage, sink Sink, options RenderOptions) error {
+	request, err := encodeRenderRequestWithOptions(entry, props, options)
 	if err != nil {
 		return fmt.Errorf("encode render request: %w", err)
 	}

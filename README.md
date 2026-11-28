@@ -1,8 +1,8 @@
 # Bifrost
 
-Bifrost serves Vite-built React pages from an ordinary Go `net/http` application. Vite owns frontend builds, plugins, assets, and development HMR. Bun executes streaming React SSR. Go owns routing, loaders, HTTP, validation, and deployment.
+Bifrost serves Vite-built React, SolidJS, and Svelte pages from an ordinary Go `net/http` application. Vite owns frontend builds, plugins, assets, and development HMR. Bun executes streaming SSR. Go owns routing, loaders, HTTP, validation, and deployment.
 
-The App Router under `app/` is the default and recommended router: `bifrost init` scaffolds it. The classic router below is the explicit, opt-in alternative for apps that declare routes in Go.
+The App Router under `app/` is the default and recommended router: `bifrost init` scaffolds it (`--framework react|solid|svelte`). The classic router below is the explicit, opt-in alternative for apps that declare routes in Go.
 
 ```go
 app, err := bifrost.New(bifrost.Config{
@@ -38,13 +38,13 @@ go tool bifrost version
 
 `init` scaffolds the App Router, resolves the module with `go get -tool`, and runs `bun install` (`--no-install` skips both). Pass `--framework react|solid|svelte` to choose the view layer (defaults to `react`; `--classic` scaffolds the classic React router instead). The tool directive makes `go tool bifrost` runnable offline from the module graph.
 
-Flags precede the package path. `build` accepts `--sourcemaps`, `--static-workers`, `--output`, `--embed-bun`, `--vite-config`, and `--render-concurrency` and `--render-queue` (the App Router takes its renderer worker count and its queue depth here). `dev` accepts `--poll`, `--vite-port` (zero picks a free port), and `--vite-config`. `routes` prints the route table (views, API handlers, and middleware) without building the app (`-C` and `--vite-config`).
+Flags precede the package path. `build` accepts `--sourcemaps`, `--static-workers`, `--output`, `--embed-bun`, `--vite-config`, `--render-concurrency`, `--render-queue`, `--target` (`linux/amd64` or `linux/arm64` cross-builds cleanly from macOS or Linux), `--asset-base` (CDN/R2 origin for `/_bifrost/dist/` assets, overridable at runtime with `BIFROST_ASSET_BASE`), `--export` (static site export for Cloudflare Pages, Workers Static Assets, R2, or S3), and `--oci` / `--oci-ref` / `--oci-base` (builds a standalone OCI/Docker image archive directly from Go without requiring a local Docker daemon). `dev` accepts `--poll`, `--vite-port` (zero picks a free port), and `--vite-config`. `routes` prints the route table (views, API handlers, and middleware) without building the app (`-C` and `--vite-config`).
 
 `dev` runs one validated bootstrap build, then owns a Bun process hosting Vite's development server and the SSR bridge. The bridge outlives Go child restarts, so a Go edit never discards frontend module state. Browser assets are proxied through your Go origin at `/_bifrost/dev/`, so HMR, module loads, and page requests share one origin and the Vite server never has to be reachable from the browser. Server and Static pages include stylesheet links from Vite's live SSR module graph, so development pages keep their styles instead of flashing unstyled content. Go replacement is detected by a long-poll to `/_bifrost/build-id` that holds until the process is replaced, so idle development generates almost no requests.
 
 `build` runs the app through describe and static-generation phases, asks Vite to build each unique client and SSR view, prerenders Static routes through Bun, compiles the Bun renderer only when the app embeds it, validates Vite's manifests, writes a strict Bifrost manifest, and atomically replaces `.bifrost`. The generated `zz_bifrost_gen.go` embeds `.bifrost` and provides the package-local `bifrostAssets` value used by `Config`.
 
-## React module contract
+## View module contract
 
 ```tsx
 export function Head(props) {
@@ -56,18 +56,21 @@ export function Page(props) {
 }
 ```
 
-`Page` is required and `Head` is optional. Only `page.tsx` can export `Head`: every other view file rejects it, because the renderer keeps a single head per route. Server and Static pages hydrate; client pages mount into an empty shell. Loader and generator props reach the browser, so never return secrets as props. Hydrated pages follow React Client Component rules: page components cannot be async, and streamed deferred UI uses `React.lazy` with `Suspense`.
+`Page` is required and `Head` is optional (in Svelte, the `.svelte` file is the default export and `<svelte:head>` or `export const metadata` supplies head tags). Only `page.*` can export `Head`: every other view file rejects it, because the renderer keeps a single head per route. Server and Static pages hydrate; client pages mount into an empty shell. Loader and generator props reach the browser, so never return secrets as props. Hydrated React pages follow React Client Component rules: page components cannot be async, and streamed deferred UI uses `React.lazy` with `Suspense`.
 
-A Server loader may return request-scoped root document attributes without putting them in React props:
+A Server loader may return request-scoped root document attributes, CSP nonces, HTTP status, and custom response headers without putting them in component props:
 
 ```go
+headers := make(http.Header)
+headers.Add("Set-Cookie", "theme=dark; Path=/")
 return bifrost.PageData{
-    Props: pageProps,
-    Document: bifrost.Document{Lang: "pt-BR", Class: "dark", Dir: "ltr"},
+    Props:    pageProps,
+    Document: bifrost.Document{Lang: "pt-BR", Class: "dark", Dir: "ltr", Nonce: nonce},
+    Headers:  headers,
 }, nil
 ```
 
-`StaticPage.Document` provides the same attributes for generated pages. Bifrost validates the language, class, and direction before writing the response.
+`StaticPage.Document` provides the same attributes for generated pages. Bifrost validates the language, class, direction, and nonce before writing the response, and emits `nonce="..."` on Bifrost script tags when `Nonce` is set.
 
 ## HTTP composition
 
@@ -175,17 +178,19 @@ The other files in a route directory are optional:
 - `template.tsx` exports `Template`, wraps everything below it like a layout, and remounts on every navigation.
 - `loading.tsx` exports `Loading`, and shows while a navigation to that route runs. It covers a route and everything below it, like `layout.tsx`, and the deepest one wins.
 - `error.tsx` exports `Error`, and `not-found.tsx` exports `NotFound`. `Error` receives an `error` object and a `reset` function that re-fetches the route.
-- `page.go` exports `Load`, the Go loader for `page.tsx`, and can export `Cache`, the `Cache-Control` of the rendered document.
+- `page.go` exports `Load` (Go loader for server routes), `Static` (generator for static prerendered routes), `Mode` (`"server"`, `"static"`, or `"client"`), and `Cache` (function or string constant for document `Cache-Control`).
 - `route.go` exports any of `Get`, `Post`, `Put`, `Patch`, `Delete`, `Head`, and `Options`.
 - `middleware.go` exports `Middleware`, which wraps every route below it.
-- `server.go` exports `Serve` and is only valid at the route root.
+- `server.go` exports `Serve` and/or `Configure(*bifrost.Config)` (optional `error` return) to attach `AppPlugin`s, `Limits`, and `Logger`; it is only valid at the route root.
 - `commands/` in the project root exports `Run` and turns the binary into a
   multi-command one (see [One-off commands](#one-off-commands)).
 - `public/` holds files served as they are.
 
 Every view accepts a default export instead of the named one, so `export default function Page` and `export default function Layout({ children })` work.
 
-Every page receives `params`, `searchParams`, and `pathname` merged into its loader props, so a page reads `params.slug` and `searchParams.tab` without asking the loader. `params` keys by folder name, a catch-all parameter is an array of segments, and a repeated query key is an array too. Because Bifrost merges them into the props, a loader must return a map or a `bifrost.PageData` whose `Props` is a map.
+Every page receives `params`, `searchParams`, and `pathname` merged into its loader props, so a page reads `params.slug` and `searchParams.tab` without asking the loader. `params` keys by folder name, a catch-all parameter is an array of segments, and a repeated query key is an array too. A loader may return a map with string keys, a Go struct (or pointer to struct), `bifrost.RawProps`, or a `bifrost.PageData` wrapping one.
+
+`bifrost build`, `dev`, and `routes` inspect your Go route packages with `go/parser` and generate `.bifrost/types.d.ts` with typed `BifrostRouteParams`, `BifrostPageProps`, `PageProps<Pattern>`, and typed `href(pattern, params)` overloads derived directly from your Go `Load` structs and route tree.
 
 A layout or a page can export `metadata`, and Bifrost merges the objects from the outer layouts down to the page, so a page overrides one key and inherits the rest. A page that exports `Head` cannot also export `metadata`. It renders `title`, `description`, `keywords`, `alternates.canonical`, `robots.index`, `robots.follow`, and `openGraph` (`title`, `description`, `url`, `images`). `generateMetadata(props)` covers what depends on the request: it receives the page props, may be async, and merges the same way.
 
@@ -234,29 +239,31 @@ so every other project builds exactly as before.
 
 ## App Router navigation
 
-Use normal `<a href="/posts/hello">` links. After the first server render, an App Router app fetches the next route through the same Go middleware and loader, lazy-loads its Vite module, and updates one React root. Shared layouts stay mounted, and back/forward, scroll, hash links, focus, page head, and root document attributes follow the route.
+Use normal `<a href="/posts/hello">` links or `<Link href="/posts/hello">`. After the first server render, an App Router app fetches the next route through the same Go middleware and loader, lazy-loads its Vite module (preloading the route's JS chunk on pointer hover/focus without triggering the Go loader), and updates in place. Shared layouts stay mounted across React, SolidJS, and Svelte, and back/forward, scroll, hash links, focus, page head, and root document attributes follow the route.
 
 Page-local state resets when the pathname changes, dynamic parameters included (`/posts/one` → `/posts/two`). Query changes keep page state but reload props; hash-only changes keep state without running the loader. Layouts keep state while they stay in the tree. Back/forward restores scroll, not unmounted page state.
 
-The current page stays visible with `aria-busy="true"` on `#app` while a navigation runs. When a `loading.tsx` covers the target route, the client renders the target tree with the loading view instead of the page and swaps in the page when the props arrive; a navigation that keeps the pathname, such as a query or hash change, never shows it, so page state survives. A newer navigation or refresh cancels the previous request. There is no prefetch or route-data cache: loaders run on route navigation and refresh, including back/forward between paths or queries.
+The current page stays visible with `aria-busy="true"` on `#app` while a navigation runs. When a `loading.*` covers the target route, the client renders the target tree with the loading view instead of the page and swaps in the page when the props arrive; a navigation that keeps the pathname, such as a query or hash change, never shows it, so page state survives. A newer navigation or refresh cancels the previous request. Loaders run on route navigation and refresh, including back/forward between paths or queries; add `data-bifrost-no-prefetch` to a link to disable JS chunk preloading on hover/focus.
 
 External links, downloads, new tabs, and modified clicks keep browser behavior; `data-bifrost-reload` on a link forces a document load. Unsupported responses, incompatible builds, and heads with scripts, base tags, or HTTP-equivalent metadata fall back to document navigation. Direct visits and links without JavaScript still use SSR.
 
-Navigation responses carry props and server-rendered head metadata, not page HTML. Bifrost still runs SSR to preserve render-error boundaries, discarding body chunks without buffering them; this saves document reloads, not SSR work. Custom middleware must preserve the navigation `Accept` header and `Vary: Accept`, and must not cache these responses.
+Navigation responses carry props and server-rendered head metadata, not page HTML. Bifrost requests head-only renders (`headOnly`) from Bun during SPA navigation so body SSR is skipped when head metadata is independent of the body. Custom middleware must preserve the navigation `Accept` header and `Vary: Accept`, and must not cache these responses.
 
-Generated App Router routes use `Route.WithNavigation()`. Its view must export a hook-free `renderPage(props, pageKey?)` tree factory, an SSR `Page` component that renders the same tree, and, when a `loading.tsx` covers the route, a `renderPending(props, pageKey?)` factory that renders the same tree with the loading view instead of the page. The factory keys the page branch by `pageKey`, keeps layout keys stable, and opts out of React Compiler memoization; hooks belong in the page and layout components inside it. Ordinary `Server`, `Static`, and `Client` declarations keep their behavior.
+### Programmatic navigation, refresh, and progressive forms
 
-### Programmatic navigation and refresh
-
-App Router apps can import `navigate`, `replace`, `refresh`, `Link`, and the navigation hooks from `virtual:bifrost/navigation`. Call `navigate`, `replace`, and `refresh` from browser event handlers or effects, not during rendering:
+App Router apps can import `navigate`, `replace`, `refresh`, `submit`, `Link`, `Form`, and the navigation hooks from `virtual:bifrost/navigation`. Call `navigate`, `replace`, `refresh`, and `submit` from browser event handlers or effects, not during rendering:
 
 ```tsx
-import { navigate, refresh } from "virtual:bifrost/navigation";
+import { Form, navigate, refresh } from "virtual:bifrost/navigation";
 
 export function Actions() {
   return <>
     <button onClick={() => navigate("/posts")}>Posts</button>
     <button onClick={() => refresh()}>Refresh</button>
+    <Form action="/api/items" method="post">
+      <input name="title" />
+      <button type="submit">Create</button>
+    </Form>
   </>;
 }
 ```
@@ -264,7 +271,8 @@ export function Actions() {
 - `navigate(href)` follows the same path as an internal link and adds a history entry. Relative URLs resolve against the current browser URL; external HTTP(S) URLs use a document load, and other URL schemes reject with `TypeError`.
 - `replace(href)` does the same but replaces the current history entry.
 - `refresh()` reruns the current URL's middleware and loader without adding a history entry, updating props and head metadata while keeping page/layout state, focus, and scroll. Call `await refresh()` after a successful mutation to display fresh server data. If the server redirects, Bifrost replaces the current history entry and applies normal route state and focus rules.
-- They return `Promise<void>`, resolving after the client update, a superseding request, or initiation of a document fallback; they do not wait for a fallback document to load. Importing them during SSR is safe, but calling them without a mounted client router rejects.
+- `Form` and `submit(formOrFormData, options?)` submit progressive-enhancement HTML forms to `route.go` or standard Go handlers without a full page reload, set `data-bifrost-pending="true"` and `aria-busy="true"` while in flight, follow redirects via `navigate`/`replace`, and automatically call `refresh()` on 2xx responses. Without JavaScript, `<Form>` submits as a standard HTML `<form>`.
+- They return `Promise<void>` (`submit` returns `Promise<Response>`), resolving after the client update, a superseding request, or initiation of a document fallback; they do not wait for a fallback document to load. Importing them during SSR is safe, but calling them without a mounted client router rejects.
 
 The hooks read the current route. Bifrost provides the values on the server and on the client, so a component that renders them hydrates without a mismatch:
 

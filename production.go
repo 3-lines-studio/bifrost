@@ -152,14 +152,14 @@ func (a *App) Register(mux *http.ServeMux) (err error) {
 	if a.runtime.devProxy != nil {
 		mux.Handle("GET "+strings.TrimSuffix(dochtml.DevPrefix, "/")+"/{path...}", a.runtime.devProxy)
 	}
-	mux.Handle("GET "+dochtml.AssetPrefix+"{path...}", &assetHandler{assets: a.runtime.assets, files: a.runtime.files, encodings: a.runtime.encodings, headers: a.hooks.assetHeaders})
+	mux.Handle("GET "+dochtml.AssetPrefix+"{path...}", newAssetHandler(a.runtime.assets, a.runtime.files, a.runtime.encodings, a.hooks.assetHeaders))
 	publicURLs := make([]string, 0, len(a.runtime.public))
 	for publicURL := range a.runtime.public {
 		publicURLs = append(publicURLs, publicURL)
 	}
 	slices.Sort(publicURLs)
 	for _, publicURL := range publicURLs {
-		mux.Handle("GET "+publicURL, &publicAssetHandler{assets: a.runtime.assets, file: a.runtime.public[publicURL], headers: a.hooks.assetHeaders})
+		mux.Handle("GET "+publicURL, newPublicAssetHandler(a.runtime.assets, a.runtime.public[publicURL], a.hooks.assetHeaders))
 	}
 	return nil
 }
@@ -728,7 +728,14 @@ func (r *productionRenderer) Render(ctx context.Context, request renderRequest, 
 		return errors.New("bifrost: renderer worker has no process")
 	}
 	entry := filepath.Join(r.root, filepath.FromSlash(request.Entry))
-	err := process.Render(ctx, entry, request.Props, sink)
+	var err error
+	if optProcess, ok := process.(interface {
+		RenderWithOptions(context.Context, string, json.RawMessage, renderproc.Sink, renderproc.RenderOptions) error
+	}); ok {
+		err = optProcess.RenderWithOptions(ctx, entry, request.Props, sink, renderproc.RenderOptions{HeadOnly: request.HeadOnly})
+	} else {
+		err = process.Render(ctx, entry, request.Props, sink)
+	}
 	var unavailable *renderproc.UnavailableError
 	if errors.As(err, &unavailable) {
 		if r.attach {

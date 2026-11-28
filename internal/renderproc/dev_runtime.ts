@@ -89,7 +89,7 @@ vite.printUrls();
 
 if (devEntries) {
   for (const name of readdirSync(devEntries)) {
-    if (!name.endsWith("-client.tsx")) continue;
+    if (!name.endsWith("-client.tsx") && !name.endsWith("-client.ts")) continue;
     await vite.warmupRequest(`/@fs${path.join(devEntries, name)}`);
   }
 }
@@ -154,7 +154,7 @@ async function collectSsrCss(entryUrl: string): Promise<string[]> {
 }
 
 async function handleRender(request: Request): Promise<Response> {
-  let input: { entry?: string; props?: unknown };
+  let input: { entry?: string; props?: unknown; headOnly?: boolean };
   try {
     input = await request.json();
   } catch (error) {
@@ -167,7 +167,7 @@ async function handleRender(request: Request): Promise<Response> {
     if (typeof module.render !== "function") {
       throw new Error(`module ${input.entry} does not export render`);
     }
-    const rendered = await module.render(input.props ?? {}, request.signal);
+    const rendered = await module.render(input.props ?? {}, request.signal, { headOnly: Boolean(input.headOnly) });
     const head = typeof rendered.head === "string" ? rendered.head : "";
     const cssLinks = (await collectSsrCss(input.entry))
       .map((url) => `<link rel="stylesheet" href="${url}">`)

@@ -520,7 +520,7 @@ func TestLoaderRedirectAndNotFound(t *testing.T) {
 func TestAssetHandlerUsesETag(t *testing.T) {
 	render := &fakeRenderer{render: func(context.Context, renderRequest, renderSink) error { return nil }}
 	_, state := runtimeFixture(t, render)
-	handler := &assetHandler{assets: state.assets, files: state.files}
+	handler := newAssetHandler(state.assets, state.files, state.encodings, nil)
 
 	first := httptest.NewRecorder()
 	handler.ServeHTTP(first, httptest.NewRequest(http.MethodGet, "/_bifrost/dist/client.js", nil))
@@ -532,25 +532,28 @@ func TestAssetHandlerUsesETag(t *testing.T) {
 		t.Fatal("missing ETag")
 	}
 
-	request := httptest.NewRequest(http.MethodGet, "/_bifrost/dist/client.js", nil)
-	request.Header.Set("If-None-Match", etag)
-	second := httptest.NewRecorder()
-	handler.ServeHTTP(second, request)
-	if second.Code != http.StatusNotModified || second.Body.Len() != 0 {
-		t.Fatalf("conditional response = %d %q", second.Code, second.Body.String())
+	for _, header := range []string{etag, "W/" + etag, `"other", ` + etag, "*"} {
+		request := httptest.NewRequest(http.MethodGet, "/_bifrost/dist/client.js", nil)
+		request.Header.Set("If-None-Match", header)
+		second := httptest.NewRecorder()
+		handler.ServeHTTP(second, request)
+		if second.Code != http.StatusNotModified || second.Body.Len() != 0 {
+			t.Fatalf("If-None-Match %q = %d %q", header, second.Code, second.Body.String())
+		}
 	}
 }
 
 func TestPublicWebManifestHeaders(t *testing.T) {
 	data := []byte(`{"name":"app"}`)
-	handler := &publicAssetHandler{
-		assets: fstest.MapFS{"public/app.webmanifest": {Data: data}},
-		file: protocol.FileRef{
+	handler := newPublicAssetHandler(
+		fstest.MapFS{"public/app.webmanifest": {Data: data}},
+		protocol.FileRef{
 			Path: "public/app.webmanifest",
 			Hash: "hash",
 			Size: int64(len(data)),
 		},
-	}
+		nil,
+	)
 
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/app.webmanifest", nil))
@@ -594,21 +597,21 @@ func TestDocumentCacheControlFollowsTheRoute(t *testing.T) {
 
 func TestPublicAssetHeadersCanOverrideDefaults(t *testing.T) {
 	data := []byte(`{"name":"app"}`)
-	handler := &publicAssetHandler{
-		assets: fstest.MapFS{"public/app.webmanifest": {Data: data}},
-		file: protocol.FileRef{
+	handler := newPublicAssetHandler(
+		fstest.MapFS{"public/app.webmanifest": {Data: data}},
+		protocol.FileRef{
 			Path: "public/app.webmanifest",
 			Hash: "hash",
 			Size: int64(len(data)),
 		},
-		headers: func(header http.Header, public bool) {
+		func(header http.Header, public bool) {
 			if !public {
 				t.Fatal("asset is not public")
 			}
 			header.Set("Content-Type", "application/json")
 			header.Set("Cache-Control", "no-store")
 		},
-	}
+	)
 
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/app.webmanifest", nil))
@@ -644,7 +647,7 @@ func encodedRuntimeFixture(t *testing.T) (*runtimeState, protocol.FileRef) {
 
 func TestAssetHandlerServesPrecompressedArtifact(t *testing.T) {
 	state, brotli := encodedRuntimeFixture(t)
-	handler := &assetHandler{assets: state.assets, files: state.files, encodings: state.encodings}
+	handler := newAssetHandler(state.assets, state.files, state.encodings, nil)
 
 	testCases := []struct {
 		name     string
@@ -684,7 +687,7 @@ func TestAssetHandlerServesPrecompressedArtifact(t *testing.T) {
 
 func TestAssetHandlerNegotiatesETagPerEncoding(t *testing.T) {
 	state, _ := encodedRuntimeFixture(t)
-	handler := &assetHandler{assets: state.assets, files: state.files, encodings: state.encodings}
+	handler := newAssetHandler(state.assets, state.files, state.encodings, nil)
 
 	request := httptest.NewRequest(http.MethodGet, "/_bifrost/dist/server.js", nil)
 	request.Header.Set("Accept-Encoding", "br")

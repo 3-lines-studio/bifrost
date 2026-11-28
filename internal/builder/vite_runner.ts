@@ -18,12 +18,14 @@ type Request = {
   root: string;
   sourceMaps: boolean;
   configFile?: string;
+  assetBase?: string;
   routes?: RouteSpec[];
   client: Target;
   server?: Target;
 };
 
 const request = (await Bun.stdin.json()) as Request;
+const expectedBase = request.assetBase ? request.assetBase.replace(/\/+$/, "") + "/_bifrost/dist/" : "/_bifrost/dist/";
 
 function generateRoutesModule(routes: RouteSpec[]): string {
   return [
@@ -71,8 +73,8 @@ function bifrostGuard(clientOutDir: string, serverOutDir?: string): Plugin {
     name: "bifrost:invariant-guard",
     enforce: "post",
     configResolved(config) {
-      if (config.base !== "/_bifrost/dist/") {
-        throw new Error(`Bifrost requires Vite base /_bifrost/dist/, got ${config.base}`);
+      if (config.base !== expectedBase) {
+        throw new Error(`Bifrost requires Vite base ${expectedBase}, got ${config.base}`);
       }
       const ssr = Boolean(config.build.ssr);
       const expected = ssr ? serverOutDir : clientOutDir;
@@ -97,7 +99,7 @@ function bifrostGuard(clientOutDir: string, serverOutDir?: string): Plugin {
 const shared = {
   root: request.root,
   configFile: request.configFile,
-  base: "/_bifrost/dist/",
+  base: expectedBase,
   logLevel: "warn" as const,
   resolve: {
     dedupe: ["react", "react-dom"],

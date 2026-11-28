@@ -256,7 +256,7 @@ func TestRenderDialsAfterRecover(t *testing.T) {
 
 func TestRuntimeSourcesPropagateCancellation(t *testing.T) {
 	for _, required := range []string{
-		"module.render(input.props ?? {}, controller.signal)",
+		"module.render(input.props ?? {}, controller.signal, { headOnly: Boolean(input.headOnly) })",
 		"reader.cancel(controller.signal.reason)",
 		"state.abort?.abort()",
 	} {
@@ -265,7 +265,7 @@ func TestRuntimeSourcesPropagateCancellation(t *testing.T) {
 		}
 	}
 	for _, required := range []string{
-		"module.render(input.props ?? {}, request.signal)",
+		"module.render(input.props ?? {}, request.signal, { headOnly: Boolean(input.headOnly) })",
 		"reader?.cancel(request.signal.reason)",
 		"cancel(reason)",
 	} {

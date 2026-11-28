@@ -13,6 +13,7 @@ const maxRequestBytes = 16 << 20;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const done = frame(DONE);
+const emptyBuffer = new Uint8Array(0);
 
 type State = {
   buffer: Uint8Array;
@@ -50,7 +51,7 @@ async function render(ws: Socket<State>, state: State, payload: Uint8Array) {
   const controller = new AbortController();
   state.abort = controller;
   try {
-    let input: { entry?: string; props?: unknown };
+    let input: { entry?: string; props?: unknown; headOnly?: boolean };
     try {
       input = JSON.parse(decoder.decode(payload));
     } catch (error) {
@@ -70,7 +71,7 @@ async function render(ws: Socket<State>, state: State, payload: Uint8Array) {
     if (typeof module.render !== "function") {
       throw new Error(`module ${input.entry} does not export render`);
     }
-    const rendered = await module.render(input.props ?? {}, controller.signal);
+    const rendered = await module.render(input.props ?? {}, controller.signal, { headOnly: Boolean(input.headOnly) });
     const head = typeof rendered.head === "string" ? rendered.head : "";
     const body: ReadableStream<Uint8Array> = rendered.body;
     if (!body || typeof body.getReader !== "function") {
@@ -111,22 +112,40 @@ Bun.listen<State>({
     data(ws, chunk) {
       const state = ws.data;
       if (state.closed) return;
-      const merged = new Uint8Array(state.buffer.length + chunk.length);
-      merged.set(state.buffer, 0);
-      merged.set(chunk, state.buffer.length);
-      state.buffer = merged;
+      let data: Uint8Array;
+      let borrowed = false;
+      if (state.buffer.length === 0) {
+        data = chunk;
+        borrowed = true;
+      } else {
+        const merged = new Uint8Array(state.buffer.length + chunk.length);
+        merged.set(state.buffer, 0);
+        merged.set(chunk, state.buffer.length);
+        data = merged;
+      }
+      let offset = 0;
       for (;;) {
-        if (state.buffer.length < 4) return;
-        const size = new DataView(state.buffer.buffer, state.buffer.byteOffset, 4).getUint32(0, false);
+        const remaining = data.length - offset;
+        if (remaining < 4) break;
+        const size = new DataView(data.buffer, data.byteOffset + offset, 4).getUint32(0, false);
         if (size > maxRequestBytes) {
           state.closed = true;
           ws.close();
           return;
         }
-        if (state.buffer.length - 4 < size) return;
-        const payload = state.buffer.subarray(4, 4 + size);
-        state.buffer = state.buffer.slice(4 + size);
+        if (remaining - 4 < size) break;
+        const payload = borrowed
+          ? data.slice(offset + 4, offset + 4 + size)
+          : data.subarray(offset + 4, offset + 4 + size);
+        offset += 4 + size;
         state.queue = state.queue.then(() => (size === 0 ? send(ws, state, done) : render(ws, state, payload)));
+      }
+      if (offset === data.length) {
+        state.buffer = emptyBuffer;
+      } else if (borrowed || offset > 0) {
+        state.buffer = data.slice(offset);
+      } else {
+        state.buffer = data;
       }
     },
     drain(ws) {

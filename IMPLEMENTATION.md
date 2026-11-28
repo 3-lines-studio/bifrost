@@ -122,7 +122,7 @@ These are regression references, not broad throughput claims.
 - The same page with `RenderConcurrency: 1`: 3,590/s at one client, 6,500/s at 16, p95 3.60 ms. With 4: 16,300/s at 4 clients.
 - No 503 at any level: the 64-deep render queue never filled with 16 concurrent clients.
 
-A single render worker caps the page at about half the throughput of two and doubles the tail latency at 16 clients. The generated app router `main.go` has no way to raise `RenderConcurrency`.
+A single render worker caps the page at about half the throughput of two and doubles the tail latency at 16 clients. Both classic apps (`Config.RenderConcurrency`) and App Router apps (`bifrost build --render-concurrency N` or `server.go`'s `Configure(*bifrost.Config)`) can tune worker count and queue depth.
 
 ## Explicitly deferred, not missing work
 
@@ -132,11 +132,10 @@ The questionnaire marked these as later work, optional plugins, or features requ
 - Incremental static regeneration.
 - Automatic critical CSS.
 - Built-in Prometheus or OpenTelemetry adapters.
-- Built-in CSP nonce rewriting and SRI.
-- A public multi-framework renderer API.
+- A public multi-framework renderer API (React, SolidJS, and Svelte are built in behind `internal/view`).
 - Serverless runtime ownership.
 - Windows support.
 
-File-based routing, route groups, nested layout discovery, client-side navigation, and markdown negotiation were on that list and are now implemented: see [the App Router files and navigation sections of the README](README.md#app-router-files).
+File-based routing, route groups, nested layout discovery, client-side navigation (with shared layout preservation across React, SolidJS, and Svelte), progressive `<Form>` submission, static/client App Router routes, Go-to-TypeScript typegen, CSP nonces, `PageData.Headers`, and markdown negotiation are implemented: see [README.md](README.md).
 
 Vite plugins own frontend extensions. The typed Go `AppRegistry` can gain additive server hooks. ISR, RSC, and new route or render kinds still require a versioned core decision rather than an unrestricted server escape hatch.

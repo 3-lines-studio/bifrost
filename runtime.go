@@ -27,9 +27,10 @@ import (
 )
 
 type renderRequest struct {
-	Pattern string
-	Entry   string
-	Props   json.RawMessage
+	Pattern  string
+	Entry    string
+	Props    json.RawMessage
+	HeadOnly bool
 }
 
 type renderSink interface {
@@ -100,6 +101,18 @@ func compileRuntime(app *App, assets fs.FS, manifest *compiledManifest, render r
 		}
 		state.devProxy = newDevelopmentProxy(port)
 	}
+	assetBase := ""
+	if devDir == "" {
+		rawBase := os.Getenv("BIFROST_ASSET_BASE")
+		if rawBase == "" {
+			rawBase = manifest.manifest.AssetBase
+		}
+		var baseErr error
+		assetBase, baseErr = dochtml.NormalizeAssetBase(rawBase)
+		if baseErr != nil {
+			return nil, baseErr
+		}
+	}
 	fw, err := viewlayer.For(manifest.manifest.Toolchain.View)
 	if err != nil {
 		return nil, err
@@ -122,7 +135,7 @@ func compileRuntime(app *App, assets fs.FS, manifest *compiledManifest, render r
 				serverEntry = (&url.URL{Path: "/@fs" + filepath.ToSlash(serverFile)}).EscapedPath()
 			}
 		}
-		shell, err := dochtml.NewShell(clientAssets, fw)
+		shell, err := dochtml.NewShellWithBase(clientAssets, fw, assetBase)
 		if err != nil {
 			return nil, fmt.Errorf("bifrost: compile route %q shell: %w", pattern, err)
 		}
@@ -166,11 +179,11 @@ func compileRuntime(app *App, assets fs.FS, manifest *compiledManifest, render r
 				}
 				handler = &developmentStaticHandler{pages: pages, page: &serverPageHandler{pattern: pattern, entry: serverEntry, shell: shell, render: render, hooks: app.hooks, limits: app.limits, logger: app.logger}}
 			} else {
-				files := make(map[string]protocol.FileRef, len(builtRoute.Documents))
+				files := make(map[string]preparedArtifact, len(builtRoute.Documents))
 				for _, document := range builtRoute.Documents {
-					files[document.Path] = document.File
+					files[document.Path] = prepareArtifact(document.File, manifest.encodings[document.File.Path], "text/html; charset=utf-8")
 				}
-				handler = &staticPageHandler{assets: assets, files: files, encodings: manifest.encodings, headers: app.hooks.assetHeaders}
+				handler = &staticPageHandler{assets: assets, files: files, headers: app.hooks.assetHeaders}
 			}
 		case routeClient:
 			document, err := shell.ClientDocument(emptyProps)
@@ -236,15 +249,26 @@ func (h *serverPageHandler) ServeHTTP(w http.ResponseWriter, request *http.Reque
 
 	status := http.StatusOK
 	errorFallbacks := 0
-	if data, ok := props.(PageData); ok {
+	var headers http.Header
+	switch data := props.(type) {
+	case PageData:
 		errorFallbacks = data.ErrorFallbacks
+		headers = data.Headers
 		if data.Status != 0 {
 			status = data.Status
-			if status < 200 || status > 599 {
-				h.serveError(w, request, fmt.Errorf("invalid page status %d", status))
-				return
+		}
+	case *PageData:
+		if data != nil {
+			errorFallbacks = data.ErrorFallbacks
+			headers = data.Headers
+			if data.Status != 0 {
+				status = data.Status
 			}
 		}
+	}
+	if status < 200 || status > 599 {
+		h.serveError(w, request, fmt.Errorf("invalid page status %d", status))
+		return
 	}
 	props, document, err := splitPageData(props)
 	if err != nil {
@@ -260,24 +284,25 @@ func (h *serverPageHandler) ServeHTTP(w http.ResponseWriter, request *http.Reque
 		return
 	}
 
-	h.renderProps(w, request, propsJSON, document, status, errorFallbacks)
+	h.renderProps(w, request, propsJSON, document, status, errorFallbacks, headers)
 }
 
-func (h *serverPageHandler) renderProps(w http.ResponseWriter, request *http.Request, propsJSON json.RawMessage, document Document, status, errorFallbacks int) {
+func (h *serverPageHandler) renderProps(w http.ResponseWriter, request *http.Request, propsJSON json.RawMessage, document Document, status, errorFallbacks int, headers http.Header) {
 	var sink pageRenderSink
+	headOnly := false
 	if markdownRequested(request.Context()) {
 		sink = &markdownRenderSink{writer: w, limits: h.limits}
 	} else {
 		encoded := newDocumentWriter(w, request)
 		defer encoded.Close()
 		w = encoded
-		sink = h.newSink(w, request, propsJSON, document, status)
+		sink, headOnly = h.newSink(w, request, propsJSON, document, status, headers)
 	}
 	var started time.Time
 	if len(h.hooks.renderHooks) > 0 {
 		started = time.Now()
 	}
-	err := h.render.Render(request.Context(), renderRequest{Pattern: h.pattern, Entry: h.entry, Props: propsJSON}, sink)
+	err := h.render.Render(request.Context(), renderRequest{Pattern: h.pattern, Entry: h.entry, Props: propsJSON, HeadOnly: headOnly}, sink)
 	if err == nil {
 		err = sink.finish()
 	}
@@ -311,8 +336,8 @@ func (h *serverPageHandler) renderError(w http.ResponseWriter, request *http.Req
 		if err != nil {
 			return false
 		}
-		sink := h.newSink(w, request, props, document, http.StatusInternalServerError)
-		err = h.render.Render(request.Context(), renderRequest{Pattern: h.pattern, Entry: h.entry, Props: props}, sink)
+		sink, headOnly := h.newSink(w, request, props, document, http.StatusInternalServerError, nil)
+		err = h.render.Render(request.Context(), renderRequest{Pattern: h.pattern, Entry: h.entry, Props: props, HeadOnly: headOnly}, sink)
 		if err == nil {
 			err = sink.finish()
 		}
@@ -356,7 +381,7 @@ func (h *developmentStaticHandler) ServeHTTP(w http.ResponseWriter, request *htt
 		http.NotFound(w, request)
 		return
 	}
-	h.page.renderProps(w, request, page.props, page.document, http.StatusOK, 0)
+	h.page.renderProps(w, request, page.props, page.document, http.StatusOK, 0, nil)
 }
 
 // statusClientClosedRequest is the nginx convention for a request the client
@@ -385,10 +410,19 @@ type httpRenderSink struct {
 	props        json.RawMessage
 	document     Document
 	status       int
+	headers      http.Header
 	started      bool
 	finished     bool
 	limits       Limits
 	cacheControl string
+}
+
+func applyResponseHeaders(dst, src http.Header) {
+	for name, values := range src {
+		for _, value := range values {
+			dst.Add(name, value)
+		}
+	}
 }
 
 func (s *httpRenderSink) Head(head []byte) error {
@@ -398,12 +432,15 @@ func (s *httpRenderSink) Head(head []byte) error {
 	if s.started {
 		return errors.New("bifrost: renderer emitted head more than once")
 	}
-	cacheControl := s.cacheControl
-	if cacheControl == "" {
-		cacheControl = defaultDocumentCacheControl
+	applyResponseHeaders(s.writer.Header(), s.headers)
+	if s.writer.Header().Get("Cache-Control") == "" {
+		cacheControl := s.cacheControl
+		if cacheControl == "" {
+			cacheControl = defaultDocumentCacheControl
+		}
+		s.writer.Header().Set("Cache-Control", cacheControl)
 	}
 	s.writer.Header().Set("Content-Type", "text/html; charset=utf-8")
-	s.writer.Header().Set("Cache-Control", cacheControl)
 	s.writer.WriteHeader(s.status)
 	s.started = true
 	if err := s.shell.WritePreamble(s.writer, head, protocolDocument(s.document)); err != nil {
@@ -439,23 +476,113 @@ func (s *httpRenderSink) finish() error {
 		return errors.New("bifrost: renderer completed more than once")
 	}
 	s.finished = true
-	return s.shell.WriteSuffix(s.writer, s.props)
+	return s.shell.WriteSuffixWithNonce(s.writer, s.props, s.document.Nonce)
+}
+
+type artifactVariant struct {
+	path          string
+	etag          string
+	contentLength string
+	encoding      string
+}
+
+type preparedArtifact struct {
+	contentType string
+	identity    artifactVariant
+	br          *artifactVariant
+	gzip        *artifactVariant
+}
+
+func prepareVariant(file protocol.FileRef, encoding string) artifactVariant {
+	etag := `"` + file.Hash
+	if encoding != "" {
+		etag += "-" + encoding
+	}
+	etag += `"`
+	return artifactVariant{
+		path:          file.Path,
+		etag:          etag,
+		contentLength: strconv.FormatInt(file.Size, 10),
+		encoding:      encoding,
+	}
+}
+
+func prepareArtifact(file protocol.FileRef, encoded map[string]protocol.FileRef, contentType string) preparedArtifact {
+	artifact := preparedArtifact{
+		contentType: contentType,
+		identity:    prepareVariant(file, ""),
+	}
+	if br, ok := encoded["br"]; ok {
+		v := prepareVariant(br, "br")
+		artifact.br = &v
+	}
+	if gz, ok := encoded["gzip"]; ok {
+		v := prepareVariant(gz, "gzip")
+		artifact.gzip = &v
+	}
+	return artifact
+}
+
+func (a *preparedArtifact) selectVariant(acceptEncoding string) artifactVariant {
+	if (a.br == nil && a.gzip == nil) || acceptEncoding == "" {
+		return a.identity
+	}
+	brQ, gzipQ := parseKnownEncodings(acceptEncoding)
+	best := a.identity
+	bestQ := 0.0
+	if a.br != nil && brQ > bestQ {
+		best = *a.br
+		bestQ = brQ
+	}
+	if a.gzip != nil && gzipQ > bestQ {
+		best = *a.gzip
+	}
+	return best
+}
+
+// etagMatches checks If-None-Match per RFC 9110 weak comparison, handling
+// wildcard "*", weak tags (W/"..."), and comma-separated entity-tag lists.
+func etagMatches(header, etag string) bool {
+	if header == "" {
+		return false
+	}
+	if header == etag {
+		return true
+	}
+	trimmed := strings.TrimSpace(header)
+	if trimmed == "*" {
+		return true
+	}
+	target := strings.TrimPrefix(etag, "W/")
+	for trimmed != "" {
+		var candidate string
+		if idx := strings.IndexByte(trimmed, ','); idx >= 0 {
+			candidate = strings.TrimSpace(trimmed[:idx])
+			trimmed = trimmed[idx+1:]
+		} else {
+			candidate = strings.TrimSpace(trimmed)
+			trimmed = ""
+		}
+		if candidate == "*" || strings.TrimPrefix(candidate, "W/") == target {
+			return true
+		}
+	}
+	return false
 }
 
 type staticPageHandler struct {
-	assets    fs.FS
-	files     map[string]protocol.FileRef
-	encodings map[string]map[string]protocol.FileRef
-	headers   AssetHeaderHook
+	assets  fs.FS
+	files   map[string]preparedArtifact
+	headers AssetHeaderHook
 }
 
 func (h *staticPageHandler) ServeHTTP(w http.ResponseWriter, request *http.Request) {
-	file, exists := h.files[request.URL.Path]
+	artifact, exists := h.files[request.URL.Path]
 	if !exists {
 		http.NotFound(w, request)
 		return
 	}
-	serveArtifact(w, request, h.assets, file, h.encodings[file.Path], "text/html; charset=utf-8", "no-cache", h.headers, false)
+	servePreparedArtifact(w, request, h.assets, &artifact, "no-cache", h.headers, false)
 }
 
 type clientPageHandler struct {
@@ -474,13 +601,13 @@ func (h *clientPageHandler) ServeHTTP(w http.ResponseWriter, request *http.Reque
 }
 
 type publicAssetHandler struct {
-	assets  fs.FS
-	file    protocol.FileRef
-	headers AssetHeaderHook
+	assets   fs.FS
+	artifact preparedArtifact
+	headers  AssetHeaderHook
 }
 
-func (h *publicAssetHandler) ServeHTTP(w http.ResponseWriter, request *http.Request) {
-	extension := path.Ext(h.file.Path)
+func newPublicAssetHandler(assets fs.FS, file protocol.FileRef, headers AssetHeaderHook) *publicAssetHandler {
+	extension := path.Ext(file.Path)
 	contentType := mime.TypeByExtension(extension)
 	if extension == ".webmanifest" {
 		contentType = "application/manifest+json"
@@ -488,28 +615,43 @@ func (h *publicAssetHandler) ServeHTTP(w http.ResponseWriter, request *http.Requ
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	serveArtifact(w, request, h.assets, h.file, nil, contentType, "public, max-age=3600", h.headers, true)
+	return &publicAssetHandler{
+		assets:   assets,
+		artifact: prepareArtifact(file, nil, contentType),
+		headers:  headers,
+	}
+}
+
+func (h *publicAssetHandler) ServeHTTP(w http.ResponseWriter, request *http.Request) {
+	servePreparedArtifact(w, request, h.assets, &h.artifact, "public, max-age=3600", h.headers, true)
 }
 
 type assetHandler struct {
-	assets    fs.FS
-	files     map[string]protocol.FileRef
-	encodings map[string]map[string]protocol.FileRef
-	headers   AssetHeaderHook
+	assets  fs.FS
+	files   map[string]preparedArtifact
+	headers AssetHeaderHook
+}
+
+func newAssetHandler(assets fs.FS, files map[string]protocol.FileRef, encodings map[string]map[string]protocol.FileRef, headers AssetHeaderHook) *assetHandler {
+	prepared := make(map[string]preparedArtifact, len(files))
+	for key, file := range files {
+		contentType := mime.TypeByExtension(path.Ext(key))
+		if contentType == "" {
+			contentType = "application/octet-stream"
+		}
+		prepared[key] = prepareArtifact(file, encodings[file.Path], contentType)
+	}
+	return &assetHandler{assets: assets, files: prepared, headers: headers}
 }
 
 func (h *assetHandler) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 	filePath := strings.TrimPrefix(request.URL.Path, dochtml.AssetPrefix)
-	file, exists := h.files[filePath]
+	artifact, exists := h.files[filePath]
 	if !exists {
 		http.NotFound(w, request)
 		return
 	}
-	contentType := mime.TypeByExtension(path.Ext(filePath))
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
-	serveArtifact(w, request, h.assets, file, h.encodings[file.Path], contentType, "public, max-age=31536000, immutable", h.headers, false)
+	servePreparedArtifact(w, request, h.assets, &artifact, "public, max-age=31536000, immutable", h.headers, false)
 }
 
 var artifactBuffers = sync.Pool{New: func() any {
@@ -517,34 +659,30 @@ var artifactBuffers = sync.Pool{New: func() any {
 	return &buffer
 }}
 
-func serveArtifact(w http.ResponseWriter, request *http.Request, assets fs.FS, file protocol.FileRef, encoded map[string]protocol.FileRef, contentType, cacheControl string, headers AssetHeaderHook, public bool) {
-	representation, encoding := negotiateEncoding(request.Header.Get("Accept-Encoding"), file, encoded)
-	etag := `"` + representation.Hash
-	if encoding != "" {
-		etag += "-" + encoding
-	}
-	etag += `"`
-	w.Header().Add("Vary", "Accept-Encoding")
-	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", cacheControl)
-	w.Header().Set("Content-Type", contentType)
-	if encoding != "" {
-		w.Header().Set("Content-Encoding", encoding)
+func servePreparedArtifact(w http.ResponseWriter, request *http.Request, assets fs.FS, artifact *preparedArtifact, cacheControl string, headers AssetHeaderHook, public bool) {
+	variant := artifact.selectVariant(request.Header.Get("Accept-Encoding"))
+	header := w.Header()
+	header.Add("Vary", "Accept-Encoding")
+	header.Set("ETag", variant.etag)
+	header.Set("Cache-Control", cacheControl)
+	header.Set("Content-Type", artifact.contentType)
+	if variant.encoding != "" {
+		header.Set("Content-Encoding", variant.encoding)
 	}
 	if headers != nil {
-		headers(w.Header(), public)
+		headers(header, public)
 	}
-	if request.Header.Get("If-None-Match") == etag {
+	if etagMatches(request.Header.Get("If-None-Match"), variant.etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	opened, err := assets.Open(representation.Path)
+	opened, err := assets.Open(variant.path)
 	if err != nil {
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return
 	}
 	defer func() { _ = opened.Close() }()
-	w.Header().Set("Content-Length", fmt.Sprintf("%d", representation.Size))
+	header.Set("Content-Length", variant.contentLength)
 	w.WriteHeader(http.StatusOK)
 	if request.Method != http.MethodHead {
 		buffer := artifactBuffers.Get().(*[]byte)

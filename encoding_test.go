@@ -57,3 +57,15 @@ func TestNegotiateEncodingSkipsMissingVariant(t *testing.T) {
 		t.Fatalf("negotiateEncoding with gzip only = %q %q", file.Path, encoding)
 	}
 }
+
+func TestAcceptsGzipZeroAlloc(t *testing.T) {
+	if !acceptsGzip("gzip, deflate, br, zstd") || !acceptsGzip("x-gzip") || !acceptsGzip("*") || acceptsGzip("br") || acceptsGzip("gzip;q=0") || acceptsGzip("") {
+		t.Fatal("unexpected acceptsGzip result")
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = acceptsGzip("gzip, deflate, br, zstd")
+	})
+	if allocs != 0 {
+		t.Fatalf("acceptsGzip allocs = %v, want 0", allocs)
+	}
+}
