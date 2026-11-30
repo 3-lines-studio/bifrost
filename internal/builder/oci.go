@@ -279,6 +279,7 @@ func BuildOCI(ctx context.Context, opts OCIOptions) error {
 			Digest:    manifestDigest,
 			Size:      int64(len(manifestBytes)),
 			Annotations: map[string]string{
+				"io.containerd.image.name":          canonicalImageName(imageRef),
 				"org.opencontainers.image.ref.name": imageRef,
 			},
 			Platform: &ociPlatform{OS: targetOS, Architecture: targetArch},
@@ -594,6 +595,21 @@ func parseImageRef(ref string) (registry, repo, tag string) {
 		registry = "registry-1.docker.io"
 	}
 	return registry, repo, tag
+}
+
+// canonicalImageName expands Docker Hub short names (e.g. "app:v1" ->
+// "docker.io/library/app:v1", "org/app:v1" -> "docker.io/org/app:v1") so
+// containerd/Docker `docker load` registers tags that `docker run app:v1` can
+// resolve directly.
+func canonicalImageName(ref string) string {
+	registry, repo, tag := parseImageRef(ref)
+	if registry == "registry-1.docker.io" {
+		registry = "docker.io"
+	}
+	if strings.HasPrefix(tag, "sha256:") {
+		return registry + "/" + repo + "@" + tag
+	}
+	return registry + "/" + repo + ":" + tag
 }
 
 func ociCacheRoot(override string) string {
