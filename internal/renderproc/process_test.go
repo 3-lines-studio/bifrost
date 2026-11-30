@@ -352,3 +352,18 @@ func TestRenderDeadlineDoesNotLeakGoroutines(t *testing.T) {
 		t.Fatalf("err = %v, want context.DeadlineExceeded", err)
 	}
 }
+
+func TestRendererSocketCreatesMissingTempDir(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "nested", "tmp")
+	t.Setenv("TMPDIR", missing)
+	socket, err := rendererSocket()
+	if err != nil {
+		t.Fatalf("rendererSocket: %v", err)
+	}
+	if !strings.HasPrefix(socket, missing+string(filepath.Separator)) {
+		t.Fatalf("socket = %q, want under %q", socket, missing)
+	}
+	if info, err := os.Stat(missing); err != nil || !info.IsDir() {
+		t.Fatalf("expected %q to be created, got %v", missing, err)
+	}
+}

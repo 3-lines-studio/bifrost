@@ -214,7 +214,11 @@ func rendererSocket() (string, error) {
 	if _, err := rand.Read(random[:]); err != nil {
 		return "", fmt.Errorf("renderer socket ID: %w", err)
 	}
-	socket := filepath.Join(os.TempDir(), fmt.Sprintf("bifrost-%d-%s.sock", os.Getpid(), hex.EncodeToString(random[:])))
+	dir := os.TempDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", fmt.Errorf("renderer socket dir %s: %w", dir, err)
+	}
+	socket := filepath.Join(dir, fmt.Sprintf("bifrost-%d-%s.sock", os.Getpid(), hex.EncodeToString(random[:])))
 	pruneStaleSockets()
 	_ = os.Remove(socket)
 	return socket, nil
