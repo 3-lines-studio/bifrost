@@ -126,7 +126,10 @@ type ociRootFS struct {
 }
 
 type ociHistoryRow struct {
-	CreatedBy string `json:"created_by,omitempty"`
+	Created    string `json:"created,omitempty"`
+	CreatedBy  string `json:"created_by,omitempty"`
+	Comment    string `json:"comment,omitempty"`
+	EmptyLayer bool   `json:"empty_layer,omitempty"`
 }
 
 type ociLayerBlob struct {

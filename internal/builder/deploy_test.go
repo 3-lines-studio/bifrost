@@ -192,6 +192,10 @@ func TestBuildOCIWithBaseImageAndCache(t *testing.T) {
 		OS:           "linux",
 		Config:       ociRuntimeCfg{Env: []string{"PATH=/usr/local/bin:/usr/bin"}},
 		RootFS:       ociRootFS{Type: "layers", DiffIDs: []string{baseDiffID}},
+		History: []ociHistoryRow{
+			{CreatedBy: "ADD rootfs.tar.xz /"},
+			{CreatedBy: "ENV PATH=/usr/local/bin:/usr/bin", EmptyLayer: true},
+		},
 	})
 	baseCfgDigest := sha256Digest(baseCfgBytes)
 	baseManifestBytes, _ := json.Marshal(ociManifest{
@@ -303,6 +307,10 @@ func TestBuildOCICopyEnvAndPrivateBaseAuth(t *testing.T) {
 		OS:           "linux",
 		Config:       ociRuntimeCfg{Env: []string{"PATH=/usr/local/bin:/usr/bin"}},
 		RootFS:       ociRootFS{Type: "layers", DiffIDs: []string{baseDiffID}},
+		History: []ociHistoryRow{
+			{CreatedBy: "ADD rootfs.tar.xz /"},
+			{CreatedBy: "ENV PATH=/usr/local/bin:/usr/bin", EmptyLayer: true},
+		},
 	})
 	baseCfgDigest := sha256Digest(baseCfgBytes)
 	baseManifestBytes, _ := json.Marshal(ociManifest{
@@ -405,6 +413,15 @@ func TestBuildOCICopyEnvAndPrivateBaseAuth(t *testing.T) {
 	}
 	if _, ok := cfg.Config.ExposedPorts["9090/tcp"]; !ok {
 		t.Fatalf("expected 9090/tcp exposed, got %+v", cfg.Config.ExposedPorts)
+	}
+	nonEmptyHistory := 0
+	for _, h := range cfg.History {
+		if !h.EmptyLayer {
+			nonEmptyHistory++
+		}
+	}
+	if nonEmptyHistory != len(cfg.RootFS.DiffIDs) {
+		t.Fatalf("non-empty history entries = %d, diff_ids = %d (history=%+v)", nonEmptyHistory, len(cfg.RootFS.DiffIDs), cfg.History)
 	}
 
 	appLayerData := entries["blobs/sha256/"+strings.TrimPrefix(man.Layers[1].Digest, "sha256:")]
