@@ -6,15 +6,20 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -29,18 +34,48 @@ const (
 	dockerListMedia     = "application/vnd.docker.distribution.manifest.list.v2+json"
 )
 
+// OCICopy describes a host file or directory to copy into the OCI app layer.
+// When Dst is empty, it defaults to /app/<clean relative Src>.
+type OCICopy struct {
+	Src string
+	Dst string
+}
+
+// ParseOCICopy parses a "src" or "src:dst" specification for --oci-copy.
+func ParseOCICopy(spec string) (OCICopy, error) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return OCICopy{}, errors.New("bifrost: --oci-copy value must not be empty")
+	}
+	src, dst, hasDst := strings.Cut(spec, ":")
+	src = strings.TrimSpace(src)
+	dst = strings.TrimSpace(dst)
+	if src == "" {
+		return OCICopy{}, fmt.Errorf("bifrost: invalid --oci-copy %q: missing source path", spec)
+	}
+	if hasDst && dst == "" {
+		return OCICopy{}, fmt.Errorf("bifrost: invalid --oci-copy %q: empty destination path", spec)
+	}
+	return OCICopy{Src: src, Dst: dst}, nil
+}
+
 // OCIOptions configures building a standalone OCI + Docker-loadable image
 // archive directly from Go without requiring a local Docker daemon.
 type OCIOptions struct {
-	OutputPath string
-	BinaryPath string
-	ImageRef   string
-	TargetOS   string
-	TargetArch string
-	BaseImage  string
-	NeedsBun   bool
-	HTTPClient *http.Client
-	CacheDir   string
+	OutputPath       string
+	BinaryPath       string
+	WorkDir          string
+	ImageRef         string
+	TargetOS         string
+	TargetArch       string
+	BaseImage        string
+	NeedsBun         bool
+	Copy             []OCICopy
+	Env              []string
+	RegistryUsername string
+	RegistryPassword string
+	HTTPClient       *http.Client
+	CacheDir         string
 }
 
 type ociDescriptor struct {
@@ -146,7 +181,7 @@ func BuildOCI(ctx context.Context, opts OCIOptions) error {
 		RootFS:       ociRootFS{Type: "layers"},
 	}
 	if baseImage != "" && baseImage != "scratch" {
-		pulledCfg, pulledLayers, err := pullBaseImage(ctx, baseImage, targetOS, targetArch, opts.HTTPClient, opts.CacheDir)
+		pulledCfg, pulledLayers, err := pullBaseImage(ctx, baseImage, targetOS, targetArch, opts.RegistryUsername, opts.RegistryPassword, opts.HTTPClient, opts.CacheDir)
 		if err != nil {
 			return fmt.Errorf("bifrost: pull OCI base image %q: %w", baseImage, err)
 		}
@@ -154,7 +189,14 @@ func BuildOCI(ctx context.Context, opts OCIOptions) error {
 		baseLayers = pulledLayers
 	}
 
-	appLayerData, diffID, err := buildAppLayer(binaryData)
+	for _, entry := range opts.Env {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok || strings.TrimSpace(k) == "" {
+			return fmt.Errorf("bifrost: invalid OCI env %q (expected KEY=VALUE)", entry)
+		}
+	}
+
+	appLayerData, diffID, err := buildAppLayer(binaryData, opts.WorkDir, opts.Copy)
 	if err != nil {
 		return fmt.Errorf("bifrost: build OCI app layer: %w", err)
 	}
@@ -170,6 +212,16 @@ func BuildOCI(ctx context.Context, opts OCIOptions) error {
 	}
 	imgCfg.Config.ExposedPorts["8080/tcp"] = struct{}{}
 	imgCfg.Config.Env = withEnv(imgCfg.Config.Env, "BIFROST_ADDR=:8080", "XDG_CACHE_HOME=/tmp")
+	if len(opts.Env) > 0 {
+		imgCfg.Config.Env = withEnv(imgCfg.Config.Env, opts.Env...)
+		for _, entry := range opts.Env {
+			if k, v, ok := strings.Cut(entry, "="); ok && k == "PORT" {
+				if p, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && p > 0 && p <= 65535 {
+					imgCfg.Config.ExposedPorts[strconv.Itoa(p)+"/tcp"] = struct{}{}
+				}
+			}
+		}
+	}
 	imgCfg.RootFS.Type = "layers"
 	imgCfg.RootFS.DiffIDs = append(imgCfg.RootFS.DiffIDs, diffID)
 	imgCfg.History = append(imgCfg.History, ociHistoryRow{CreatedBy: "bifrost build --oci"})
@@ -319,24 +371,49 @@ func BuildOCI(ctx context.Context, opts OCIOptions) error {
 	return nil
 }
 
-func buildAppLayer(binaryData []byte) (compressed []byte, diffID string, err error) {
+func buildAppLayer(binaryData []byte, workDir string, copies []OCICopy) (compressed []byte, diffID string, err error) {
 	var rawBuf bytes.Buffer
 	tw := tar.NewWriter(&rawBuf)
-	for _, dir := range []struct {
-		name string
-		mode int64
-	}{
-		{"app/", 0o755},
-		{"tmp/", 0o1777},
-	} {
-		if err := tw.WriteHeader(&tar.Header{
-			Name:     dir.name,
-			Typeflag: tar.TypeDir,
-			Mode:     dir.mode,
-			ModTime:  time.Unix(0, 0),
-		}); err != nil {
-			return nil, "", err
+	writtenDirs := map[string]bool{}
+	ensureDir := func(dirPath string, mode int64) error {
+		dirPath = strings.Trim(path.Clean(dirPath), "/")
+		if dirPath == "" || dirPath == "." {
+			return nil
 		}
+		parts := strings.Split(dirPath, "/")
+		cur := ""
+		for i, part := range parts {
+			if cur == "" {
+				cur = part
+			} else {
+				cur += "/" + part
+			}
+			key := cur + "/"
+			if writtenDirs[key] {
+				continue
+			}
+			writtenDirs[key] = true
+			dirMode := int64(0o755)
+			if i == len(parts)-1 && mode != 0 {
+				dirMode = mode
+			}
+			if err := tw.WriteHeader(&tar.Header{
+				Name:     key,
+				Typeflag: tar.TypeDir,
+				Mode:     dirMode,
+				ModTime:  time.Unix(0, 0),
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if err := ensureDir("app", 0o755); err != nil {
+		return nil, "", err
+	}
+	if err := ensureDir("tmp", 0o1777); err != nil {
+		return nil, "", err
 	}
 	if err := tw.WriteHeader(&tar.Header{
 		Name:    "app/app",
@@ -349,6 +426,105 @@ func buildAppLayer(binaryData []byte) (compressed []byte, diffID string, err err
 	if _, err := tw.Write(binaryData); err != nil {
 		return nil, "", err
 	}
+
+	if len(copies) > 0 {
+		baseDir := workDir
+		if baseDir == "" {
+			baseDir = "."
+		}
+		type tarFileEntry struct {
+			dst  string
+			src  string
+			mode int64
+		}
+		var fileEntries []tarFileEntry
+		seenFiles := map[string]bool{"app/app": true}
+		for _, item := range copies {
+			hostSrc := item.Src
+			if !filepath.IsAbs(hostSrc) {
+				hostSrc = filepath.Join(baseDir, hostSrc)
+			}
+			info, err := os.Stat(hostSrc)
+			if err != nil {
+				return nil, "", fmt.Errorf("stat %s: %w", item.Src, err)
+			}
+			dstRoot, err := resolveContainerCopyDest(item.Src, item.Dst)
+			if err != nil {
+				return nil, "", err
+			}
+			if !info.IsDir() {
+				if seenFiles[dstRoot] {
+					continue
+				}
+				seenFiles[dstRoot] = true
+				mode := int64(0o644)
+				if info.Mode()&0o111 != 0 {
+					mode = 0o755
+				}
+				fileEntries = append(fileEntries, tarFileEntry{dst: dstRoot, src: hostSrc, mode: mode})
+				continue
+			}
+			if err := filepath.WalkDir(hostSrc, func(p string, d fs.DirEntry, walkErr error) error {
+				if walkErr != nil {
+					return walkErr
+				}
+				rel, err := filepath.Rel(hostSrc, p)
+				if err != nil {
+					return err
+				}
+				if rel == "." {
+					return nil
+				}
+				containerPath := path.Join(dstRoot, filepath.ToSlash(rel))
+				if d.IsDir() {
+					return ensureDir(containerPath, 0o755)
+				}
+				if !d.Type().IsRegular() {
+					return nil
+				}
+				if seenFiles[containerPath] {
+					return nil
+				}
+				seenFiles[containerPath] = true
+				fi, err := d.Info()
+				if err != nil {
+					return err
+				}
+				mode := int64(0o644)
+				if fi.Mode()&0o111 != 0 {
+					mode = 0o755
+				}
+				fileEntries = append(fileEntries, tarFileEntry{dst: containerPath, src: p, mode: mode})
+				return nil
+			}); err != nil {
+				return nil, "", fmt.Errorf("walk %s: %w", item.Src, err)
+			}
+		}
+		sort.Slice(fileEntries, func(i, j int) bool { return fileEntries[i].dst < fileEntries[j].dst })
+		for _, fe := range fileEntries {
+			if dir := path.Dir(fe.dst); dir != "." && dir != "" {
+				if err := ensureDir(dir, 0o755); err != nil {
+					return nil, "", err
+				}
+			}
+			data, err := os.ReadFile(fe.src)
+			if err != nil {
+				return nil, "", fmt.Errorf("read %s: %w", fe.src, err)
+			}
+			if err := tw.WriteHeader(&tar.Header{
+				Name:    fe.dst,
+				Mode:    fe.mode,
+				Size:    int64(len(data)),
+				ModTime: time.Unix(0, 0),
+			}); err != nil {
+				return nil, "", err
+			}
+			if _, err := tw.Write(data); err != nil {
+				return nil, "", err
+			}
+		}
+	}
+
 	if err := tw.Close(); err != nil {
 		return nil, "", err
 	}
@@ -367,6 +543,24 @@ func buildAppLayer(binaryData []byte) (compressed []byte, diffID string, err err
 		return nil, "", err
 	}
 	return gzBuf.Bytes(), diffID, nil
+}
+
+func resolveContainerCopyDest(src, dst string) (string, error) {
+	if dst == "" {
+		cleanSrc := path.Clean(filepath.ToSlash(src))
+		if strings.HasPrefix(cleanSrc, "/") || cleanSrc == "." || cleanSrc == ".." || strings.HasPrefix(cleanSrc, "../") {
+			return "", fmt.Errorf("bifrost: --oci-copy %q requires an explicit container destination (src:dst)", src)
+		}
+		return path.Join("app", cleanSrc), nil
+	}
+	if strings.Contains(dst, "..") {
+		return "", fmt.Errorf("bifrost: --oci-copy destination %q must not contain '..'", dst)
+	}
+	cleanDst := strings.TrimPrefix(path.Clean("/"+filepath.ToSlash(dst)), "/")
+	if cleanDst == "" || cleanDst == "." {
+		return "", fmt.Errorf("bifrost: invalid --oci-copy destination %q", dst)
+	}
+	return cleanDst, nil
 }
 
 func sha256Digest(data []byte) string {
@@ -412,11 +606,14 @@ func ociCacheRoot(override string) string {
 	return filepath.Join(os.TempDir(), "bifrost-oci-cache")
 }
 
-func pullBaseImage(ctx context.Context, ref, targetOS, targetArch string, client *http.Client, cacheDir string) (ociImageConfig, []ociLayerBlob, error) {
+func pullBaseImage(ctx context.Context, ref, targetOS, targetArch, username, password string, client *http.Client, cacheDir string) (ociImageConfig, []ociLayerBlob, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 2 * time.Minute}
 	}
 	registry, repo, tag := parseImageRef(ref)
+	if username == "" && password == "" {
+		username, password = resolveRegistryAuth(registry)
+	}
 	scheme := "https"
 	if strings.HasPrefix(registry, "127.0.0.1") || strings.HasPrefix(registry, "localhost") {
 		scheme = "http"
@@ -424,8 +621,9 @@ func pullBaseImage(ctx context.Context, ref, targetOS, targetArch string, client
 	baseURL := fmt.Sprintf("%s://%s/v2/%s", scheme, registry, repo)
 
 	token := ""
+	useBasic := false
 	doReq := func(url, accept string) (*http.Response, error) {
-		send := func(tok string) (*http.Response, error) {
+		send := func(tok string, basic bool) (*http.Response, error) {
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 			if err != nil {
 				return nil, err
@@ -435,22 +633,28 @@ func pullBaseImage(ctx context.Context, ref, targetOS, targetArch string, client
 			}
 			if tok != "" {
 				req.Header.Set("Authorization", "Bearer "+tok)
+			} else if basic && (username != "" || password != "") {
+				req.SetBasicAuth(username, password)
 			}
 			return client.Do(req)
 		}
-		resp, err := send(token)
+		resp, err := send(token, useBasic)
 		if err != nil {
 			return nil, err
 		}
 		if resp.StatusCode == http.StatusUnauthorized {
 			challenge := resp.Header.Get("WWW-Authenticate")
 			_ = resp.Body.Close()
-			tok, err := fetchBearerToken(ctx, client, challenge)
+			if strings.HasPrefix(strings.TrimSpace(challenge), "Basic") && !useBasic && (username != "" || password != "") {
+				useBasic = true
+				return send("", true)
+			}
+			tok, err := fetchBearerToken(ctx, client, challenge, username, password)
 			if err != nil {
 				return nil, err
 			}
 			token = tok
-			return send(token)
+			return send(token, false)
 		}
 		return resp, nil
 	}
@@ -552,7 +756,7 @@ func pullBaseImage(ctx context.Context, ref, targetOS, targetArch string, client
 	return cfg, layers, nil
 }
 
-func fetchBearerToken(ctx context.Context, client *http.Client, challenge string) (string, error) {
+func fetchBearerToken(ctx context.Context, client *http.Client, challenge, username, password string) (string, error) {
 	rest, ok := strings.CutPrefix(strings.TrimSpace(challenge), "Bearer ")
 	if !ok {
 		return "", fmt.Errorf("unsupported registry auth %q", challenge)
@@ -584,6 +788,9 @@ func fetchBearerToken(ctx context.Context, client *http.Client, challenge string
 	if err != nil {
 		return "", err
 	}
+	if username != "" || password != "" {
+		req.SetBasicAuth(username, password)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
@@ -606,4 +813,77 @@ func fetchBearerToken(ctx context.Context, client *http.Client, challenge string
 		return payload.AccessToken, nil
 	}
 	return "", errors.New("registry token response was empty")
+}
+
+func resolveRegistryAuth(registry string) (string, string) {
+	if raw := strings.TrimSpace(os.Getenv("DOCKER_AUTH_CONFIG")); raw != "" {
+		if u, p, ok := lookupDockerAuth([]byte(raw), registry); ok {
+			return u, p
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if data, err := os.ReadFile(filepath.Join(home, ".docker", "config.json")); err == nil {
+			if u, p, ok := lookupDockerAuth(data, registry); ok {
+				return u, p
+			}
+		}
+	}
+	if strings.EqualFold(registry, "ghcr.io") {
+		if tok := strings.TrimSpace(os.Getenv("GHCR_TOKEN")); tok != "" {
+			user := strings.TrimSpace(os.Getenv("GITHUB_ACTOR"))
+			if user == "" {
+				user = "token"
+			}
+			return user, tok
+		}
+		if tok := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); tok != "" {
+			user := strings.TrimSpace(os.Getenv("GITHUB_ACTOR"))
+			if user == "" {
+				user = "token"
+			}
+			return user, tok
+		}
+	}
+	return "", ""
+}
+
+func lookupDockerAuth(data []byte, registry string) (string, string, bool) {
+	var cfg struct {
+		Auths map[string]struct {
+			Auth     string `json:"auth"`
+			Username string `json:"username"`
+			Password string `json:"password"`
+		} `json:"auths"`
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return "", "", false
+	}
+	candidates := []string{
+		registry,
+		"https://" + registry,
+		"https://" + registry + "/v1/",
+		"http://" + registry,
+	}
+	if registry == "registry-1.docker.io" {
+		candidates = append(candidates, "https://index.docker.io/v1/", "index.docker.io", "docker.io")
+	}
+	for _, key := range candidates {
+		entry, ok := cfg.Auths[key]
+		if !ok {
+			continue
+		}
+		if entry.Username != "" || entry.Password != "" {
+			return entry.Username, entry.Password, true
+		}
+		if entry.Auth != "" {
+			decoded, err := base64.StdEncoding.DecodeString(entry.Auth)
+			if err != nil {
+				continue
+			}
+			if u, p, ok := strings.Cut(string(decoded), ":"); ok {
+				return u, p, true
+			}
+		}
+	}
+	return "", "", false
 }

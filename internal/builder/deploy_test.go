@@ -182,7 +182,7 @@ func TestBuildOCIScratchProducesValidArchive(t *testing.T) {
 }
 
 func TestBuildOCIWithBaseImageAndCache(t *testing.T) {
-	baseLayer, baseDiffID, err := buildAppLayer([]byte("base-bun-binary"))
+	baseLayer, baseDiffID, err := buildAppLayer([]byte("base-bun-binary"), "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,6 +289,134 @@ func TestBuildOCIWithBaseImageAndCache(t *testing.T) {
 		if !strings.Contains(joinedEnv, want) {
 			t.Fatalf("merged env missing %q:\n%s", want, joinedEnv)
 		}
+	}
+}
+
+func TestBuildOCICopyEnvAndPrivateBaseAuth(t *testing.T) {
+	baseLayer, baseDiffID, err := buildAppLayer([]byte("base-ffmpeg-bun"), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseLayerDigest := sha256Digest(baseLayer)
+	baseCfgBytes, _ := json.Marshal(ociImageConfig{
+		Architecture: "amd64",
+		OS:           "linux",
+		Config:       ociRuntimeCfg{Env: []string{"PATH=/usr/local/bin:/usr/bin"}},
+		RootFS:       ociRootFS{Type: "layers", DiffIDs: []string{baseDiffID}},
+	})
+	baseCfgDigest := sha256Digest(baseCfgBytes)
+	baseManifestBytes, _ := json.Marshal(ociManifest{
+		SchemaVersion: 2,
+		MediaType:     ociManifestMedia,
+		Config:        ociDescriptor{MediaType: ociConfigMedia, Digest: baseCfgDigest, Size: int64(len(baseCfgBytes))},
+		Layers:        []ociDescriptor{{MediaType: ociLayerGzipMedia, Digest: baseLayerDigest, Size: int64(len(baseLayer))}},
+	})
+
+	var gotBasicUser, gotBasicPass string
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			gotBasicUser, gotBasicPass, _ = r.BasicAuth()
+			if gotBasicUser != "octocat" || gotBasicPass != "ghp_secret" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{"token":"private-tok"}`))
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer private-tok" {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="`+server.URL+`/token",service="ghcr.io",scope="repository:org/picsel-base:pull"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/v2/org/picsel-base/manifests/latest":
+			_, _ = w.Write(baseManifestBytes)
+		case "/v2/org/picsel-base/blobs/" + baseCfgDigest:
+			_, _ = w.Write(baseCfgBytes)
+		case "/v2/org/picsel-base/blobs/" + baseLayerDigest:
+			_, _ = w.Write(baseLayer)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	workDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(workDir, "blog", "posts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(workDir, "public"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "blog", "posts", "hello.md"), []byte("# Hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "public", "wm.png"), []byte("PNGDATA"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	binPath := filepath.Join(workDir, "picsel")
+	if err := os.WriteFile(binPath, []byte("picsel-elf"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	outTar := filepath.Join(workDir, "picsel.oci.tar")
+	registryHost := strings.TrimPrefix(server.URL, "http://")
+	if err := BuildOCI(context.Background(), OCIOptions{
+		OutputPath: outTar,
+		BinaryPath: binPath,
+		WorkDir:    workDir,
+		ImageRef:   "ghcr.io/3-lines-studio/picsel:test",
+		TargetOS:   "linux",
+		TargetArch: "amd64",
+		BaseImage:  registryHost + "/org/picsel-base:latest",
+		Copy: []OCICopy{
+			{Src: "blog"},
+			{Src: "public/wm.png", Dst: "/app/public/wm.png"},
+		},
+		Env: []string{
+			"PORT=9090",
+			"BUN_JSC_numberOfGCMarkers=1",
+		},
+		RegistryUsername: "octocat",
+		RegistryPassword: "ghp_secret",
+		HTTPClient:       server.Client(),
+		CacheDir:         filepath.Join(workDir, "cache"),
+	}); err != nil {
+		t.Fatalf("BuildOCI: %v", err)
+	}
+
+	if gotBasicUser != "octocat" || gotBasicPass != "ghp_secret" {
+		t.Fatalf("token endpoint basic auth = %q:%q", gotBasicUser, gotBasicPass)
+	}
+	entries := readTarEntries(t, outTar)
+	var idx ociIndex
+	_ = json.Unmarshal(entries["index.json"], &idx)
+	var man ociManifest
+	_ = json.Unmarshal(entries["blobs/sha256/"+strings.TrimPrefix(idx.Manifests[0].Digest, "sha256:")], &man)
+	var cfg ociImageConfig
+	_ = json.Unmarshal(entries["blobs/sha256/"+strings.TrimPrefix(man.Config.Digest, "sha256:")], &cfg)
+
+	joinedEnv := strings.Join(cfg.Config.Env, "\n")
+	for _, want := range []string{"PORT=9090", "BUN_JSC_numberOfGCMarkers=1"} {
+		if !strings.Contains(joinedEnv, want) {
+			t.Fatalf("image env missing %q:\n%s", want, joinedEnv)
+		}
+	}
+	if _, ok := cfg.Config.ExposedPorts["9090/tcp"]; !ok {
+		t.Fatalf("expected 9090/tcp exposed, got %+v", cfg.Config.ExposedPorts)
+	}
+
+	appLayerData := entries["blobs/sha256/"+strings.TrimPrefix(man.Layers[1].Digest, "sha256:")]
+	layerFiles := readGzipTarEntries(t, appLayerData)
+	if string(layerFiles["app/app"]) != "picsel-elf" {
+		t.Fatalf("app/app = %q", layerFiles["app/app"])
+	}
+	if string(layerFiles["app/blog/posts/hello.md"]) != "# Hi\n" {
+		t.Fatalf("app/blog/posts/hello.md = %q", layerFiles["app/blog/posts/hello.md"])
+	}
+	if string(layerFiles["app/public/wm.png"]) != "PNGDATA" {
+		t.Fatalf("app/public/wm.png = %q", layerFiles["app/public/wm.png"])
 	}
 }
 

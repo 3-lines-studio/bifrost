@@ -74,8 +74,19 @@ func runBuild(args []string) error {
 	ociOutput := flags.String("oci", "", "write a standalone OCI/Docker image archive tarball (no Docker required)")
 	ociRef := flags.String("oci-ref", "bifrost-app:latest", "image tag annotation for --oci")
 	ociBase := flags.String("oci-base", "", "base image for --oci (defaults to oven/bun:1-slim for host-Bun SSR, scratch otherwise)")
+	var ociCopies, ociEnvs stringSliceFlag
+	flags.Var(&ociCopies, "oci-copy", "copy a file or directory into the OCI image (src or src:dst; repeatable)")
+	flags.Var(&ociEnvs, "oci-env", "set an environment variable in the OCI image config (KEY=VALUE; repeatable)")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	parsedCopies := make([]builder.OCICopy, 0, len(ociCopies))
+	for _, raw := range ociCopies {
+		cp, err := builder.ParseOCICopy(raw)
+		if err != nil {
+			return err
+		}
+		parsedCopies = append(parsedCopies, cp)
 	}
 	packagePath := "."
 	if flags.NArg() > 0 {
@@ -154,11 +165,14 @@ func runBuild(args []string) error {
 		if err := builder.BuildOCI(ctx, builder.OCIOptions{
 			OutputPath: *ociOutput,
 			BinaryPath: binaryPath,
+			WorkDir:    *dir,
 			ImageRef:   *ociRef,
 			TargetOS:   targetOS,
 			TargetArch: targetArch,
 			BaseImage:  *ociBase,
 			NeedsBun:   hasServerRoutes && options.HostBun,
+			Copy:       parsedCopies,
+			Env:        ociEnvs,
 		}); err != nil {
 			return err
 		}
@@ -213,4 +227,12 @@ func printRouteTable(description protocol.DescribeResult, extra []routeRow) {
 	for _, row := range rows {
 		_, _ = fmt.Fprintf(os.Stdout, "  %-12s %-30s %s\n", row.kind, row.pattern, row.source)
 	}
+}
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(value string) error {
+	*s = append(*s, value)
+	return nil
 }
