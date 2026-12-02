@@ -168,7 +168,7 @@ fn rust_svelte_app_router_scaffold(crate_name: &str) -> BTreeMap<String, String>
     files.insert(
         "Cargo.toml".into(),
         format!(
-            "[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\naxum = \"0.8\"\nbifrost = {{ git = \"https://github.com/3-lines-studio/bifrost\", package = \"bifrost\" }}\ninclude_dir = \"0.7\"\nserde = {{ version = \"1\", features = [\"derive\"] }}\nserde_json = \"1\"\ntokio = {{ version = \"1\", features = [\"macros\", \"rt-multi-thread\"] }}\n"
+            "[workspace]\n\n[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\naxum = \"0.8\"\nbifrost = {{ git = \"https://github.com/3-lines-studio/bifrost\", package = \"bifrost\" }}\ninclude_dir = \"0.7\"\nserde = {{ version = \"1\", features = [\"derive\"] }}\nserde_json = \"1\"\ntokio = {{ version = \"1\", features = [\"macros\", \"rt-multi-thread\"] }}\n"
         ),
     );
     files.insert(
@@ -281,7 +281,7 @@ fn rust_svelte_classic_scaffold(crate_name: &str) -> BTreeMap<String, String> {
     files.insert(
         "Cargo.toml".into(),
         format!(
-            "[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\naxum = \"0.8\"\nbifrost = {{ git = \"https://github.com/3-lines-studio/bifrost\", package = \"bifrost\" }}\ninclude_dir = \"0.7\"\nserde = {{ version = \"1\", features = [\"derive\"] }}\nserde_json = \"1\"\ntokio = {{ version = \"1\", features = [\"macros\", \"rt-multi-thread\"] }}\n"
+            "[workspace]\n\n[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\naxum = \"0.8\"\nbifrost = {{ git = \"https://github.com/3-lines-studio/bifrost\", package = \"bifrost\" }}\ninclude_dir = \"0.7\"\nserde = {{ version = \"1\", features = [\"derive\"] }}\nserde_json = \"1\"\ntokio = {{ version = \"1\", features = [\"macros\", \"rt-multi-thread\"] }}\n"
         ),
     );
     files.insert(

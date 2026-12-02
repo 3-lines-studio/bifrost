@@ -172,8 +172,135 @@ pub fn request_page<T: Serialize>(
                 error_fallbacks,
             })
         }
-        Err(err @ LoaderError::Redirect { .. }) => Err(err),
-        Err(LoaderError::Status { status, message }) => {
+        Err(err) => handle_loader_error(
+            pathname,
+            raw_query,
+            params,
+            err,
+            has_not_found,
+            error_fallbacks,
+        ),
+    }
+}
+
+/// Clones the HTTP method, URI, version, and headers of an incoming request into
+/// a bodyless `axum::extract::Request` so ancestor `layout.rs` loaders share the
+/// exact same `pub async fn load(req: Request)` signature as `page.rs`.
+pub fn clone_request_head(req: &axum::extract::Request) -> axum::extract::Request {
+    let mut builder = axum::http::Request::builder()
+        .method(req.method().clone())
+        .uri(req.uri().clone())
+        .version(req.version());
+    if let Some(headers) = builder.headers_mut() {
+        *headers = req.headers().clone();
+    }
+    builder
+        .body(axum::body::Body::empty())
+        .expect("valid cloned request head")
+}
+
+/// Accumulates props, headers, status, and HTML document metadata across
+/// nested `layout.rs` loaders (outermost -> innermost) and `page.rs`.
+pub struct PageAccumulator {
+    props: serde_json::Map<String, serde_json::Value>,
+    document: Document,
+    status: StatusCode,
+    headers: HeaderMap,
+}
+
+impl Default for PageAccumulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PageAccumulator {
+    pub fn new() -> Self {
+        Self {
+            props: serde_json::Map::new(),
+            document: Document::default(),
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+        }
+    }
+
+    pub fn merge<T: Serialize>(
+        &mut self,
+        result: Result<PageData<T>, LoaderError>,
+    ) -> Result<(), LoaderError> {
+        let page = result?;
+        let val = serde_json::to_value(&page.props)
+            .map_err(|e| LoaderError::internal(format!("encode page props: {e}")))?;
+        match val {
+            serde_json::Value::Object(map) => {
+                for (k, v) in map {
+                    self.props.insert(k, v);
+                }
+            }
+            serde_json::Value::Null => {}
+            _ => {
+                return Err(LoaderError::internal("page props must be a JSON object"));
+            }
+        }
+        if !page.document.lang.is_empty() {
+            self.document.lang = page.document.lang;
+        }
+        if !page.document.class.is_empty() {
+            self.document.class = page.document.class;
+        }
+        if !page.document.dir.is_empty() {
+            self.document.dir = page.document.dir;
+        }
+        if !page.document.nonce.is_empty() {
+            self.document.nonce = page.document.nonce;
+        }
+        if page.status != StatusCode::OK {
+            self.status = page.status;
+        }
+        for (name, value) in &page.headers {
+            self.headers.append(name.clone(), value.clone());
+        }
+        Ok(())
+    }
+
+    pub fn into_loaded_page(
+        self,
+        pathname: &str,
+        raw_query: Option<&str>,
+        params: &[(&str, serde_json::Value)],
+        error_fallbacks: usize,
+    ) -> Result<LoadedPage, LoaderError> {
+        let base = serde_json::to_vec(&serde_json::Value::Object(self.props))
+            .map_err(|e| LoaderError::internal(format!("encode page props: {e}")))?;
+        let props_json = enrich_props_json(&base, params, raw_query, pathname)
+            .map_err(|e| LoaderError::internal(e.to_string()))?;
+        let document = self
+            .document
+            .normalize()
+            .map_err(|e| LoaderError::internal(e.to_string()))?;
+        Ok(LoadedPage {
+            props_json,
+            document,
+            status: self.status,
+            headers: self.headers,
+            error_fallbacks,
+        })
+    }
+}
+
+/// Maps a loader error (from either `layout.rs` or `page.rs`) into a redirect,
+/// `not-found` boundary, `error` boundary, or direct HTTP error response.
+pub fn handle_loader_error(
+    pathname: &str,
+    raw_query: Option<&str>,
+    params: &[(&str, serde_json::Value)],
+    err: LoaderError,
+    has_not_found: bool,
+    error_fallbacks: usize,
+) -> Result<LoadedPage, LoaderError> {
+    match err {
+        err @ LoaderError::Redirect { .. } => Err(err),
+        LoaderError::Status { status, message } => {
             if status == StatusCode::NOT_FOUND && has_not_found {
                 let props_json = enrich_props_json(
                     br#"{"__bifrostNotFound":true}"#,
@@ -303,5 +430,38 @@ mod tests {
         assert_eq!(parsed["searchParams"]["a"], "1");
         assert_eq!(parsed["searchParams"]["b"][0], "two");
         assert_eq!(parsed["pathname"], "/posts/hello");
+    }
+
+    #[test]
+    fn page_accumulator_merges_layout_and_page_props() {
+        let mut acc = PageAccumulator::new();
+        acc.merge(Ok(PageData::new(serde_json::json!({
+            "user": "berti",
+            "title": "Layout Title"
+        }))))
+        .unwrap();
+        acc.merge(Ok(PageData::new(serde_json::json!({
+            "title": "Page Title",
+            "count": 42
+        }))))
+        .unwrap();
+        let loaded = acc.into_loaded_page("/billing", None, &[], 0).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&loaded.props_json).unwrap();
+        assert_eq!(parsed["user"], "berti");
+        assert_eq!(parsed["title"], "Page Title");
+        assert_eq!(parsed["count"], 42);
+        assert_eq!(parsed["pathname"], "/billing");
+    }
+
+    #[test]
+    fn page_accumulator_short_circuits_redirect() {
+        let mut acc = PageAccumulator::new();
+        let err = acc
+            .merge::<serde_json::Value>(Err(LoaderError::redirect("/login")))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            LoaderError::Redirect { ref location, .. } if location == "/login"
+        ));
     }
 }

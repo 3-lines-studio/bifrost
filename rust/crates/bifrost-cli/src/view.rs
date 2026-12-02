@@ -143,7 +143,7 @@ impl Framework {
     pub fn mount_entry(self, source_quoted: &str) -> String {
         match self {
             Self::Svelte => format!(
-                "import {{ mount }} from 'svelte';\nimport * as M from {source_quoted};\nconst root=document.getElementById('app'); if(!root) throw new Error('missing #app'); if(typeof Reflect.get(M,'layers')==='function'){{const props={{pathname:location.pathname,params:{{}},searchParams:{{}}}};mount(Reflect.get(M,'Shell'),{{target:root,props:{{state:{{layers:Reflect.get(M,'layers')(props,location.pathname),props}}}}}});}}else{{mount(M.default,{{target:root,props:{{}}}});}}\n"
+                "import {{ mount }} from 'svelte';\nimport * as M from {source_quoted};\nconst root=document.getElementById('app'); if(!root) throw new Error('missing #app'); if(typeof Reflect.get(M,'layers')==='function'){{const props={{pathname:location.pathname,params:{{}},searchParams:{{}}}};mount(Reflect.get(M,'Shell'),{{target:root,props:{{state:{{layers:Reflect.get(M,'layers')(props,location.pathname),props}}}}}});}}else{{mount(Reflect.get(M,'default'),{{target:root,props:{{}}}});}}\n"
             ),
             Self::React => format!(
                 "import React from 'react';\nimport {{ createRoot }} from 'react-dom/client';\nimport {{ Page }} from {source_quoted};\nconst root=document.getElementById('app'); if(!root) throw new Error('missing #app'); createRoot(root).render(React.createElement(Page, {{}}));\n"
@@ -157,7 +157,7 @@ impl Framework {
     pub fn hydrate_entry(self, source_quoted: &str) -> String {
         match self {
             Self::Svelte => format!(
-                "import {{ hydrate }} from 'svelte';\nimport * as M from {source_quoted};\nconst node=document.getElementById('__BIFROST_PROPS__'); const props=node?.textContent ? JSON.parse(node.textContent) : {{}}; const root=document.getElementById('app'); if(!root) throw new Error('missing #app'); if(typeof Reflect.get(M,'layers')==='function'){{hydrate(Reflect.get(M,'Shell'),{{target:root,props:{{state:{{layers:Reflect.get(M,'layers')(props,props.pathname),props}}}}}});}}else{{hydrate(M.default,{{target:root,props}});}}\n"
+                "import {{ hydrate }} from 'svelte';\nimport * as M from {source_quoted};\nconst node=document.getElementById('__BIFROST_PROPS__'); const props=node?.textContent ? JSON.parse(node.textContent) : {{}}; const root=document.getElementById('app'); if(!root) throw new Error('missing #app'); if(typeof Reflect.get(M,'layers')==='function'){{hydrate(Reflect.get(M,'Shell'),{{target:root,props:{{state:{{layers:Reflect.get(M,'layers')(props,props.pathname),props}}}}}});}}else{{hydrate(Reflect.get(M,'default'),{{target:root,props}});}}\n"
             ),
             Self::React => format!(
                 "import React from 'react';\nimport {{ hydrateRoot }} from 'react-dom/client';\nimport {{ Page }} from {source_quoted};\nconst node=document.getElementById('__BIFROST_PROPS__'); const props=node?.textContent ? JSON.parse(node.textContent) : {{}}; const root=document.getElementById('app'); if(!root) throw new Error('missing #app'); hydrateRoot(root, React.createElement(Page, props));\n"
@@ -171,7 +171,7 @@ impl Framework {
     pub fn server_entry(self, source_quoted: &str) -> String {
         match self {
             Self::Svelte => format!(
-                "import {{ render as renderComponent }} from 'svelte/server';\nimport * as M from {source_quoted};\nexport async function render(props, _signal, options) {{ const renderHead = Reflect.get(M, 'renderHead'); const metaHead = typeof renderHead === 'function' ? await renderHead(props) : ''; const layers = Reflect.get(M, 'layers'); if (options?.headOnly && typeof renderHead === 'function') {{ const body = new ReadableStream({{ start(controller) {{ controller.close(); }} }}); return {{ head: metaHead, body }}; }} const result = typeof layers === 'function' ? await renderComponent(Reflect.get(M, 'Shell'), {{ props: {{ state: {{ layers: layers(props, props.pathname), props }} }} }}) : await renderComponent(M.default, {{ props }}); const html = result?.body ?? ''; const head = metaHead + (result?.head ?? ''); const bytes = new TextEncoder().encode(html); const body = new ReadableStream({{ start(controller) {{ controller.enqueue(bytes); controller.close(); }} }}); return {{ head, body }}; }}\n"
+                "import {{ render as renderComponent }} from 'svelte/server';\nimport * as M from {source_quoted};\nexport async function render(props, _signal, options) {{ const renderHead = Reflect.get(M, 'renderHead'); const metaHead = typeof renderHead === 'function' ? await renderHead(props) : ''; const layers = Reflect.get(M, 'layers'); if (options?.headOnly && typeof renderHead === 'function') {{ const body = new ReadableStream({{ start(controller) {{ controller.close(); }} }}); return {{ head: metaHead, body }}; }} const result = typeof layers === 'function' ? await renderComponent(Reflect.get(M, 'Shell'), {{ props: {{ state: {{ layers: layers(props, props.pathname), props }} }} }}) : await renderComponent(Reflect.get(M, 'default'), {{ props }}); const html = result?.body ?? ''; const head = metaHead + (result?.head ?? ''); const bytes = new TextEncoder().encode(html); const body = new ReadableStream({{ start(controller) {{ controller.enqueue(bytes); controller.close(); }} }}); return {{ head, body }}; }}\n"
             ),
             Self::React => format!(
                 "import React from 'react';\nimport {{ renderToReadableStream, renderToString }} from 'react-dom/server';\nimport * as M from {source_quoted};\nexport async function render(props, signal, options) {{ let renderError; const renderHead = Reflect.get(M, 'renderHead'); const Head = Reflect.get(M, 'Head'); const headElement = typeof renderHead === 'function' ? await renderHead(props) : typeof Head === 'function' ? React.createElement(Head, props) : null; const head = headElement ? renderToString(headElement) : ''; if (options?.headOnly) {{ const body = new ReadableStream({{ start(controller) {{ controller.close(); }} }}); return {{ head, body }}; }} const source = await renderToReadableStream(React.createElement(M.Page, props), {{ signal, onError(error) {{ renderError = error instanceof Error ? error : new Error(String(error)); }} }}); const reader = source.getReader(); const body = new ReadableStream({{ async pull(controller) {{ try {{ const result = await reader.read(); if (renderError) throw renderError; if (result.done) controller.close(); else controller.enqueue(result.value); }} catch (error) {{ controller.error(error); }} }}, cancel(reason) {{ return reader.cancel(reason); }} }}); return {{ head, body }}; }}\n"
@@ -457,7 +457,7 @@ fn react_view_module(spec: &Spec) -> ViewOutput {
                 js_quote(&wrapper.key)
             };
             wrapped = format!(
-                "<{} key={{{key}}} params={{props.params}}>{wrapped}</{}>",
+                "<{} key={{{key}}} {{...props}}>{wrapped}</{}>",
                 wrapper.import.alias, wrapper.import.alias
             );
         }
@@ -1137,7 +1137,7 @@ const SVELTE_LAYER_COMPONENT: &str = r#"<script>
   {#key current.key}
     {#if index + 1 < layers.length}
       {@const Wrapper = current.component}
-      <Wrapper params={props.params}>
+      <Wrapper {...props}>
         <Self {layers} index={index + 1} {props} />
       </Wrapper>
     {:else}
@@ -1482,7 +1482,7 @@ function RouteLayer(props: { state: () => ShellState; index: number }): JSX.Elem
     const Comp = entry.current.component;
     if (entry.hasChild) {
       return (
-        <Comp params={props.state().props.params}>
+        <Comp {...props.state().props}>
           <RouteLayer state={props.state} index={props.index + 1} />
         </Comp>
       );

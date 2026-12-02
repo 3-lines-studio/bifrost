@@ -109,6 +109,7 @@ fn parse_bool_val(inline: Option<&str>) -> Result<bool, String> {
 
 async fn run_build(args: &[String]) -> Result<(), String> {
     let mut output: Option<PathBuf> = None;
+    let mut bin_out: Option<PathBuf> = None;
     let mut dir = PathBuf::from(".");
     let mut static_workers: usize = 4;
     let mut render_concurrency: usize = 0;
@@ -137,6 +138,9 @@ async fn run_build(args: &[String]) -> Result<(), String> {
         if let Some((name, inline)) = split_flag(arg) {
             match name {
                 "output" => output = Some(PathBuf::from(take_value(args, &mut i, inline, name)?)),
+                "o" | "bin-out" => {
+                    bin_out = Some(PathBuf::from(take_value(args, &mut i, inline, name)?))
+                }
                 "C" => dir = PathBuf::from(take_value(args, &mut i, inline, name)?),
                 "static-workers" => {
                     static_workers = take_value(args, &mut i, inline, name)?
@@ -171,6 +175,16 @@ async fn run_build(args: &[String]) -> Result<(), String> {
                 "oci-env" => oci_envs.push(take_value(args, &mut i, inline, name)?),
                 "h" | "help" => {
                     eprintln!("usage: bifrost build [options] [package]");
+                    eprintln!(
+                        "  -o, --bin-out <path>       Copy the built release binary to <path>"
+                    );
+                    eprintln!("  --output <dir>             Override built assets directory");
+                    eprintln!(
+                        "  --target <os/arch>         Cross-compile target (e.g. linux/amd64)"
+                    );
+                    eprintln!("  --embed-bun                Embed Bun runtime inside assets");
+                    eprintln!("  --export <dir>             Export static site to <dir>");
+                    eprintln!("  --oci <tar>                Package into an OCI image tarball");
                     return Ok(());
                 }
                 other => return Err(format!("unknown build flag --{other}")),
@@ -227,8 +241,8 @@ async fn run_build(args: &[String]) -> Result<(), String> {
             }
         })
         .await?;
-        let build_exe = export_dir.is_none() || oci_output.is_some();
-        if oci_output.is_some() {
+        let build_exe = export_dir.is_none() || oci_output.is_some() || bin_out.is_some();
+        if oci_output.is_some() || (build_exe && !target_os.is_empty()) {
             Some(cargo_build_binary_for_target(
                 &project_root,
                 true,
@@ -236,8 +250,7 @@ async fn run_build(args: &[String]) -> Result<(), String> {
                 &target_arch,
             )?)
         } else if build_exe {
-            let _ = cargo_build_binary(&project_root, true)?;
-            None
+            Some(cargo_build_binary(&project_root, true)?)
         } else {
             None
         }
@@ -249,17 +262,48 @@ async fn run_build(args: &[String]) -> Result<(), String> {
             }
         })
         .await?;
-        if oci_output.is_some() {
+        if oci_output.is_some() || (bin_out.is_some() && !target_os.is_empty()) {
             Some(cargo_build_binary_for_target(
                 &project_root,
                 true,
                 &target_os,
                 &target_arch,
             )?)
+        } else if bin_out.is_some() {
+            Some(cargo_build_binary(&project_root, true)?)
         } else {
             None
         }
     };
+
+    if let Some(ref dest) = bin_out {
+        let bin = binary_path
+            .as_ref()
+            .ok_or_else(|| "bifrost: missing compiled binary for -o/--bin-out".to_string())?;
+        let resolved_dest = if dest.is_absolute() {
+            dest.clone()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| format!("bifrost: cwd: {e}"))?
+                .join(dest)
+        };
+        if let Some(parent) = resolved_dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("bifrost: create {}: {e}", parent.display()))?;
+        }
+        std::fs::copy(bin, &resolved_dest).map_err(|e| {
+            format!(
+                "bifrost: copy binary {} -> {}: {e}",
+                bin.display(),
+                resolved_dest.display()
+            )
+        })?;
+        println!("Binary: {}", resolved_dest.display());
+    } else if oci_output.is_none()
+        && let Some(ref bin) = binary_path
+    {
+        println!("Binary: {}", bin.display());
+    }
 
     if let Some(oci_path) = oci_output {
         let bin =
