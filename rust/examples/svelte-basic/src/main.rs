@@ -2,7 +2,7 @@ use axum::extract::{Path, Query, Request};
 use axum::routing::get;
 use axum::{Json, RequestExt, Router};
 use bifrost::{Bifrost, Document, LoaderError, PageData, StaticPage, TS};
-use include_dir::{include_dir, Dir};
+use include_dir::{Dir, include_dir};
 use serde::Serialize;
 use std::collections::HashMap;
 

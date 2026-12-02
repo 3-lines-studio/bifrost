@@ -1,4 +1,4 @@
-.PHONY: check test race vet gate demo bench fuzz throughput integration dev-integration reproducible
+.PHONY: check test race vet gate demo bench fuzz throughput integration dev-integration reproducible rust-test rust-clippy rust-integration
 
 check: test race vet gate demo
 
@@ -49,3 +49,12 @@ reproducible:
 	go run ./cmd/bifrost build ./example/basic
 	diff -u /tmp/bifrost-manifest-1.json example/basic/.bifrost/manifest.json
 	rm -f /tmp/bifrost-manifest-1.json
+
+rust-test:
+	cd rust && cargo test
+
+rust-clippy:
+	cd rust && cargo clippy --all-targets -- -D warnings
+
+rust-integration:
+	bash ./scripts/rust-integration.sh

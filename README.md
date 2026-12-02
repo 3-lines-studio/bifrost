@@ -363,6 +363,19 @@ See [DEPLOY.md](DEPLOY.md) for artifact sizes per router mix, environment variab
 
 Linux amd64 and arm64 production, containers, and macOS development. Windows is not supported.
 
+## Rust + Svelte
+
+Bifrost also ships an Axum-native Rust runtime crate under [rust/](rust/README.md) sharing the exact same Schema 5 build protocol, Vite pipeline, Svelte 5 view layer, Bun IPC renderer, and Dockerless `--oci` packager:
+
+```sh
+bifrost init --lang rust ./myapp
+cd myapp
+bun install
+bifrost dev .
+```
+
+See [rust/README.md](rust/README.md), [rust/examples/svelte-app-router](rust/examples/svelte-app-router/src/main.rs), and [rust/examples/svelte-basic](rust/examples/svelte-basic/src/main.rs).
+
 ## Checks
 
 ```sh
@@ -373,6 +386,9 @@ make dev-integration
 make reproducible
 make bench
 make throughput
+make rust-test
+make rust-clippy
+make rust-integration
 ```
 
 The integration scripts serve on `127.0.0.1:8080`, `:8081` and `:8082`. Set `BIFROST_TEST_PORT` to move the whole range, for example `BIFROST_TEST_PORT=8090 make integration` when 8080 is taken.

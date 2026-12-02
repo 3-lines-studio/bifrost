@@ -55,11 +55,7 @@ pub(crate) fn pattern_matches(pattern: &str, path: &str) -> bool {
     let pat = if pattern == "/{$}" {
         "/"
     } else if let Some(stripped) = pattern.strip_suffix("/{$}") {
-        if stripped.is_empty() {
-            "/"
-        } else {
-            stripped
-        }
+        if stripped.is_empty() { "/" } else { stripped }
     } else {
         pattern
     };
@@ -140,14 +136,14 @@ pub fn accepts_markdown(header: &str) -> bool {
         let mut q: f64 = 1.0;
         let mut valid = true;
         for param in segments {
-            if let Some((k, v)) = param.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("q") {
-                    match v.trim().parse::<f64>() {
-                        Ok(parsed) if (0.0..=1.0).contains(&parsed) => q = parsed,
-                        _ => {
-                            valid = false;
-                            break;
-                        }
+            if let Some((k, v)) = param.split_once('=')
+                && k.trim().eq_ignore_ascii_case("q")
+            {
+                match v.trim().parse::<f64>() {
+                    Ok(parsed) if (0.0..=1.0).contains(&parsed) => q = parsed,
+                    _ => {
+                        valid = false;
+                        break;
                     }
                 }
             }
@@ -207,7 +203,9 @@ mod tests {
 
     #[test]
     fn converts_svelte_html_to_markdown() {
-        let md = html_to_markdown("<main><h1>Hello Rust</h1><p>Fast <strong>SSR</strong></p></main>").unwrap();
+        let md =
+            html_to_markdown("<main><h1>Hello Rust</h1><p>Fast <strong>SSR</strong></p></main>")
+                .unwrap();
         assert!(md.contains("Hello Rust"));
         assert!(md.contains("**SSR**"));
     }

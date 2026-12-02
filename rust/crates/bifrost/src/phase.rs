@@ -18,7 +18,9 @@ pub fn building() -> bool {
 }
 
 pub fn active_phase() -> Option<String> {
-    std::env::var(BUILD_PHASE_ENV).ok().filter(|v| !v.is_empty())
+    std::env::var(BUILD_PHASE_ENV)
+        .ok()
+        .filter(|v| !v.is_empty())
 }
 
 pub fn write_describe(

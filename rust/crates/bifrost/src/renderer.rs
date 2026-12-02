@@ -5,8 +5,8 @@ use hyper_util::rt::TokioIo;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -58,9 +58,7 @@ pub trait Renderer: Send + Sync {
         req: RenderRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<RenderOutput, RenderError>> + Send + 'a>>;
 
-    fn health<'a>(
-        &'a self,
-    ) -> Pin<Box<dyn Future<Output = Result<(), RenderError>> + Send + 'a>>;
+    fn health<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<(), RenderError>> + Send + 'a>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -267,8 +265,8 @@ impl BunIpcRenderer {
 }
 
 fn encode_json_payload(req: &RenderRequest<'_>) -> Result<Vec<u8>, RenderError> {
-    let quoted_entry = serde_json::to_string(req.entry)
-        .map_err(|e| RenderError::Transport(e.to_string()))?;
+    let quoted_entry =
+        serde_json::to_string(req.entry).map_err(|e| RenderError::Transport(e.to_string()))?;
     let props = if req.props_json.is_empty() {
         b"{}"
     } else {
@@ -310,9 +308,7 @@ impl Renderer for BunIpcRenderer {
         })
     }
 
-    fn health<'a>(
-        &'a self,
-    ) -> Pin<Box<dyn Future<Output = Result<(), RenderError>> + Send + 'a>> {
+    fn health<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<(), RenderError>> + Send + 'a>> {
         Box::pin(async move {
             for worker in &self.workers {
                 worker.ping().await?;
@@ -379,7 +375,9 @@ fn decode_frames(mut raw: &[u8]) -> Result<RenderOutput, RenderError> {
         let size = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]) as usize;
         raw = &raw[5..];
         if size > MAX_FRAME_BYTES || raw.len() < size {
-            return Err(RenderError::Transport("truncated dev renderer frame".into()));
+            return Err(RenderError::Transport(
+                "truncated dev renderer frame".into(),
+            ));
         }
         let payload = &raw[..size];
         raw = &raw[size..];
@@ -439,9 +437,7 @@ impl Renderer for ViteDevRenderer {
         })
     }
 
-    fn health<'a>(
-        &'a self,
-    ) -> Pin<Box<dyn Future<Output = Result<(), RenderError>> + Send + 'a>> {
+    fn health<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<(), RenderError>> + Send + 'a>> {
         Box::pin(async move {
             let http_req = Request::builder()
                 .method("GET")

@@ -1,19 +1,19 @@
-use crate::dochtml::{escape_script_json, Shell, ASSET_PREFIX, DEV_PREFIX};
+use crate::dochtml::{ASSET_PREFIX, DEV_PREFIX, Shell, escape_script_json};
 use crate::error::{Error, LoaderError};
-use crate::markdown::{accepts_markdown, html_to_markdown, MarkdownMatcher, MarkdownRequested};
+use crate::markdown::{MarkdownMatcher, MarkdownRequested, accepts_markdown, html_to_markdown};
 use crate::protocol::{DocumentAttributes, FileRef, Manifest, RuntimeLimits, SCHEMA};
 use crate::renderer::{
     BunIpcRenderer, RenderError, RenderOutput, RenderRequest, Renderer, ViteDevRenderer,
 };
+use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
-use axum::Router;
 use bytes::Bytes;
-use flate2::write::GzEncoder;
 use flate2::Compression;
+use flate2::write::GzEncoder;
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use include_dir::Dir;
@@ -125,15 +125,15 @@ impl PreparedArtifact {
 
     fn select(&self, accept_encoding: &str) -> &PreparedVariant {
         if !accept_encoding.is_empty() {
-            if let Some(ref br) = self.br {
-                if accept_encoding.contains("br") {
-                    return br;
-                }
+            if let Some(ref br) = self.br
+                && accept_encoding.contains("br")
+            {
+                return br;
             }
-            if let Some(ref gz) = self.gzip {
-                if accept_encoding.contains("gzip") {
-                    return gz;
-                }
+            if let Some(ref gz) = self.gzip
+                && accept_encoding.contains("gzip")
+            {
+                return gz;
             }
         }
         &self.identity
@@ -154,10 +154,10 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
                     return false;
                 }
                 for param in iter {
-                    if let Some((k, v)) = param.split_once('=') {
-                        if k.trim().eq_ignore_ascii_case("q") {
-                            return v.trim().parse::<f64>().map(|q| q > 0.0).unwrap_or(false);
-                        }
+                    if let Some((k, v)) = param.split_once('=')
+                        && k.trim().eq_ignore_ascii_case("q")
+                    {
+                        return v.trim().parse::<f64>().map(|q| q > 0.0).unwrap_or(false);
                     }
                 }
                 true
@@ -187,15 +187,14 @@ fn serve_artifact(
     if let Some(inm) = req_headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
+        && (inm == "*" || inm == variant.etag.to_str().unwrap_or(""))
     {
-        if inm == "*" || inm == variant.etag.to_str().unwrap_or("") {
-            return Response::builder()
-                .status(StatusCode::NOT_MODIFIED)
-                .header(header::ETAG, variant.etag.clone())
-                .header(header::VARY, "Accept-Encoding")
-                .body(Body::empty())
-                .unwrap();
-        }
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, variant.etag.clone())
+            .header(header::VARY, "Accept-Encoding")
+            .body(Body::empty())
+            .unwrap();
     }
 
     let mut builder = Response::builder()
@@ -231,10 +230,7 @@ struct ServerRouteState {
     navigation_build: Option<String>,
 }
 
-async fn handle_server_route(
-    State(state): State<Arc<ServerRouteState>>,
-    req: Request,
-) -> Response {
+async fn handle_server_route(State(state): State<Arc<ServerRouteState>>, req: Request) -> Response {
     let is_head = req.method() == Method::HEAD;
     let want_gzip = !is_head && accepts_gzip(req.headers());
     let accept_header = req
@@ -290,7 +286,9 @@ async fn handle_server_route(
                 let html_str = String::from_utf8_lossy(&body);
                 let md = match html_to_markdown(&html_str) {
                     Ok(m) => m,
-                    Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+                    Err(e) => {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+                    }
                 };
                 return Response::builder()
                     .status(loaded.status)
@@ -306,16 +304,17 @@ async fn handle_server_route(
                 let props_str = match std::str::from_utf8(&safe_json) {
                     Ok(s) => s,
                     Err(e) => {
-                        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+                        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
                     }
                 };
-                let raw_props = match serde_json::value::RawValue::from_string(props_str.to_string())
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
-                    }
-                };
+                let raw_props =
+                    match serde_json::value::RawValue::from_string(props_str.to_string()) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                                .into_response();
+                        }
+                    };
                 let head_str = String::from_utf8_lossy(&head);
                 let payload = NavigationPage {
                     build: state.navigation_build.as_deref().unwrap_or(""),
@@ -327,7 +326,7 @@ async fn handle_server_route(
                 let json = match serde_json::to_vec(&payload) {
                     Ok(j) => Bytes::from(j),
                     Err(e) => {
-                        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+                        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
                     }
                 };
                 return build_encoded_response(
@@ -389,12 +388,10 @@ async fn handle_server_route(
                     if let Ok(RenderOutput::Buffered { head, body }) =
                         state.renderer.render(fallback_req).await
                     {
-                        let html = state.shell.render_buffered(
-                            &head,
-                            &body,
-                            &err_safe,
-                            &loaded.document,
-                        );
+                        let html =
+                            state
+                                .shell
+                                .render_buffered(&head, &body, &err_safe, &loaded.document);
                         return build_encoded_response(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "text/html; charset=utf-8",
@@ -666,10 +663,10 @@ fn axum_pattern(pattern: &str) -> String {
         pattern.to_string()
     };
     // Convert Go ServeMux wildcard `{name...}` to Axum 0.8 `{*name}`
-    if let Some(open) = base.find('{') {
-        if let Some(rest) = base[open + 1..].strip_suffix("...}") {
-            return format!("{}{{*{rest}}}", &base[..open]);
-        }
+    if let Some(open) = base.find('{')
+        && let Some(rest) = base[open + 1..].strip_suffix("...}")
+    {
+        return format!("{}{{*{rest}}}", &base[..open]);
     }
     base
 }
@@ -691,7 +688,10 @@ fn extract_dir(dir: &Dir<'_>, dst: &Path) -> Result<(), Error> {
 
 fn entry_files_for_framework(framework: &str, view_id: &str) -> (String, String) {
     match framework {
-        "svelte" => (format!("{view_id}-client.ts"), format!("{view_id}-server.ts")),
+        "svelte" => (
+            format!("{view_id}-client.ts"),
+            format!("{view_id}-server.ts"),
+        ),
         _ => (
             format!("{view_id}-client.tsx"),
             format!("{view_id}-server.tsx"),
@@ -745,9 +745,7 @@ pub async fn compile_runtime(
     } else if dev_dir.is_some() {
         let socket = std::env::var("BIFROST_VITE_SOCKET")
             .map_err(|_| Error::new("BIFROST_VITE_SOCKET is required in dev mode"))?;
-        let r = ViteDevRenderer::attach(socket)
-            .await
-            .map_err(Error::new)?;
+        let r = ViteDevRenderer::attach(socket).await.map_err(Error::new)?;
         Some(Arc::new(r))
     } else if let Some(ref rt_file) = manifest.runtime {
         let dir = std::env::temp_dir().join(format!("bifrost-rs-run-{}", std::process::id()));
@@ -760,15 +758,9 @@ pub async fn compile_runtime(
         }
         let script = dir.join(&rt_file.path);
         let bun_bin = std::env::var("BIFROST_BUN").unwrap_or_else(|_| "bun".to_string());
-        let r = BunIpcRenderer::start(
-            &bun_bin,
-            &script,
-            &dir,
-            render_concurrency,
-            render_queue,
-        )
-        .await
-        .map_err(Error::new)?;
+        let r = BunIpcRenderer::start(&bun_bin, &script, &dir, render_concurrency, render_queue)
+            .await
+            .map_err(Error::new)?;
         runtime_dir = Some(dir);
         Some(Arc::new(r))
     } else {
@@ -804,12 +796,12 @@ pub async fn compile_runtime(
     let mut non_server_exact = Vec::new();
 
     for decl in routes {
-        let built = built_routes.get(decl.pattern.as_str()).ok_or_else(|| {
-            Error::new(format!("manifest missing route {}", decl.pattern))
-        })?;
-        let view = views_by_id.get(built.view_id.as_str()).ok_or_else(|| {
-            Error::new(format!("manifest missing view {}", built.view_id))
-        })?;
+        let built = built_routes
+            .get(decl.pattern.as_str())
+            .ok_or_else(|| Error::new(format!("manifest missing route {}", decl.pattern)))?;
+        let view = views_by_id
+            .get(built.view_id.as_str())
+            .ok_or_else(|| Error::new(format!("manifest missing view {}", built.view_id)))?;
 
         let (mut shell, server_entry) = if let Some(ref dev) = dev_dir {
             let (client_name, server_name) = entry_files_for_framework(framework, &view.id);
@@ -890,10 +882,8 @@ pub async fn compile_runtime(
                         shell,
                         pages,
                     });
-                    router = router.route(
-                        &route_pat,
-                        get(handle_dev_static_route).with_state(state),
-                    );
+                    router =
+                        router.route(&route_pat, get(handle_dev_static_route).with_state(state));
                 } else {
                     let mut docs: HashMap<String, PreparedArtifact> =
                         HashMap::with_capacity(built.documents.len());
@@ -958,19 +948,19 @@ pub async fn compile_runtime(
         let client_assets = Arc::new(client_assets);
         router = router.route(
             &format!("{ASSET_PREFIX}{{*path}}"),
-            get(move |AxumPath(path): AxumPath<String>, headers: HeaderMap| {
-                let client_assets = Arc::clone(&client_assets);
-                async move {
-                    match client_assets.get(&path) {
-                        Some(art) => serve_artifact(
-                            art,
-                            &headers,
-                            "public, max-age=31536000, immutable",
-                        ),
-                        None => StatusCode::NOT_FOUND.into_response(),
+            get(
+                move |AxumPath(path): AxumPath<String>, headers: HeaderMap| {
+                    let client_assets = Arc::clone(&client_assets);
+                    async move {
+                        match client_assets.get(&path) {
+                            Some(art) => {
+                                serve_artifact(art, &headers, "public, max-age=31536000, immutable")
+                            }
+                            None => StatusCode::NOT_FOUND.into_response(),
+                        }
                     }
-                }
-            }),
+                },
+            ),
         );
 
         // Serve public/ files
@@ -1034,12 +1024,11 @@ pub async fn compile_runtime(
         get(move |req: Request| {
             let build_id = Arc::clone(&build_id);
             async move {
-                if is_dev {
-                    if let Some(q) = req.uri().query() {
-                        if q.contains(&format!("wait={build_id}")) {
-                            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                        }
-                    }
+                if is_dev
+                    && let Some(q) = req.uri().query()
+                    && q.contains(&format!("wait={build_id}"))
+                {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                 }
                 Response::builder()
                     .status(StatusCode::OK)

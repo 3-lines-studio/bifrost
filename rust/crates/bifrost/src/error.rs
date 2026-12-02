@@ -39,8 +39,14 @@ impl From<serde_json::Error> for Error {
 /// Error returned from a page loader, supporting custom HTTP statuses and redirects.
 #[derive(Debug)]
 pub enum LoaderError {
-    Status { status: StatusCode, message: String },
-    Redirect { status: StatusCode, location: String },
+    Status {
+        status: StatusCode,
+        message: String,
+    },
+    Redirect {
+        status: StatusCode,
+        location: String,
+    },
 }
 
 impl LoaderError {

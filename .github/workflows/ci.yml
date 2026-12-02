@@ -29,3 +29,33 @@ jobs:
 
       - name: Run all checks
         run: make check
+
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Rust tests & clippy
+        run: |
+          make rust-test
+          make rust-clippy
+
+      - name: Build Rust + Svelte examples
+        run: |
+          (cd rust/examples/svelte-basic && bun install --frozen-lockfile)
+          go run ./cmd/bifrost build ./rust/examples/svelte-basic
+          cargo build --release --manifest-path rust/examples/svelte-basic/Cargo.toml
+          (cd rust/examples/svelte-app-router && bun install --frozen-lockfile)
+          go run ./cmd/bifrost build ./rust/examples/svelte-app-router

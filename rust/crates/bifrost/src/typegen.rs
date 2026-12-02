@@ -81,10 +81,10 @@ pub fn write_types(
     out.push_str("}\n");
 
     let target = source_root.join("bifrost.d.ts");
-    if let Ok(current) = std::fs::read_to_string(&target) {
-        if current == out {
-            return Ok(());
-        }
+    if let Ok(current) = std::fs::read_to_string(&target)
+        && current == out
+    {
+        return Ok(());
     }
     std::fs::write(&target, out)?;
     Ok(())

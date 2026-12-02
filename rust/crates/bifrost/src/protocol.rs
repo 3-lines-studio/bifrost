@@ -177,7 +177,10 @@ pub struct FileRef {
 
 /// Computes the canonical `Spec` (sorted by pattern) and its SHA-256 hex digest,
 /// matching Go's `makeBuildSpec` byte-for-byte.
-pub fn make_build_spec(framework: &str, mut routes: Vec<RouteSpec>) -> Result<(Spec, String), serde_json::Error> {
+pub fn make_build_spec(
+    framework: &str,
+    mut routes: Vec<RouteSpec>,
+) -> Result<(Spec, String), serde_json::Error> {
     routes.sort_by(|a, b| a.pattern.cmp(&b.pattern));
     let spec = Spec {
         schema: SCHEMA,

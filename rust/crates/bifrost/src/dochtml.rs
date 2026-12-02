@@ -283,18 +283,10 @@ pub fn escape_script_json(raw: &[u8]) -> Vec<u8> {
         if raw[i] == b'<' {
             out.extend_from_slice(br"\u003c");
             i += 1;
-        } else if i + 2 < raw.len()
-            && raw[i] == 0xe2
-            && raw[i + 1] == 0x80
-            && raw[i + 2] == 0xa8
-        {
+        } else if i + 2 < raw.len() && raw[i] == 0xe2 && raw[i + 1] == 0x80 && raw[i + 2] == 0xa8 {
             out.extend_from_slice(br"\u2028");
             i += 3;
-        } else if i + 2 < raw.len()
-            && raw[i] == 0xe2
-            && raw[i + 1] == 0x80
-            && raw[i + 2] == 0xa9
-        {
+        } else if i + 2 < raw.len() && raw[i] == 0xe2 && raw[i + 1] == 0x80 && raw[i + 2] == 0xa9 {
             out.extend_from_slice(br"\u2029");
             i += 3;
         } else {

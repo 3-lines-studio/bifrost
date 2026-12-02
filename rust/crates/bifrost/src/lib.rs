@@ -26,7 +26,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::{Router, ServiceExt};
 use markdown::ResolveMarkdown;
-use protocol::{make_build_spec, GeneratedPage, RouteSpec};
+use protocol::{GeneratedPage, RouteSpec, make_build_spec};
 use runtime::{BoxLoader, LoadedPage, RouteDecl, RouteKind, Runtime};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -334,13 +334,12 @@ impl Builder {
     /// Enables client-side navigation (`virtual:bifrost/navigation`) on the most
     /// recently added Server route.
     pub fn with_navigation(mut self) -> Self {
-        if let Some(last) = self.routes.last_mut() {
-            if let RouteKind::Server {
+        if let Some(last) = self.routes.last_mut()
+            && let RouteKind::Server {
                 ref mut navigation, ..
             } = last.kind
-            {
-                *navigation = true;
-            }
+        {
+            *navigation = true;
         }
         self
     }
@@ -348,14 +347,13 @@ impl Builder {
     /// Sets a custom `Cache-Control` header on the most recently added Server route
     /// (for example `"public, s-maxage=60"`).
     pub fn with_cache(mut self, value: impl Into<String>) -> Self {
-        if let Some(last) = self.routes.last_mut() {
-            if let RouteKind::Server {
+        if let Some(last) = self.routes.last_mut()
+            && let RouteKind::Server {
                 ref mut cache_control,
                 ..
             } = last.kind
-            {
-                *cache_control = Some(value.into());
-            }
+        {
+            *cache_control = Some(value.into());
         }
         self
     }
@@ -391,7 +389,10 @@ impl Builder {
                 )));
             }
             if !seen.insert(r.pattern.clone()) {
-                return Err(Error::new(format!("duplicate route pattern {:?}", r.pattern)));
+                return Err(Error::new(format!(
+                    "duplicate route pattern {:?}",
+                    r.pattern
+                )));
             }
             let (kind, navigation) = match r.kind {
                 RouteKind::Server { navigation, .. } => ("server", navigation),
@@ -442,9 +443,7 @@ impl Builder {
                         }
                     }
                     pages.sort_by(|a, b| {
-                        a.pattern
-                            .cmp(&b.pattern)
-                            .then_with(|| a.path.cmp(&b.path))
+                        a.pattern.cmp(&b.pattern).then_with(|| a.path.cmp(&b.path))
                     });
                     phase::write_generate(spec_hash, self.limits, pages)?;
                     return Ok(Bifrost { runtime: None });

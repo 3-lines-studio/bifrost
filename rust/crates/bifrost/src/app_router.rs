@@ -125,8 +125,9 @@ pub fn enrich_props_json(
     };
     let path_json = serde_json::to_vec(pathname)?;
 
-    let mut out =
-        Vec::with_capacity(base.len() + params_json.len() + search_json.len() + path_json.len() + 48);
+    let mut out = Vec::with_capacity(
+        base.len() + params_json.len() + search_json.len() + path_json.len() + 48,
+    );
     if base.len() == 2 {
         out.push(b'{');
     } else {
@@ -174,9 +175,13 @@ pub fn request_page<T: Serialize>(
         Err(err @ LoaderError::Redirect { .. }) => Err(err),
         Err(LoaderError::Status { status, message }) => {
             if status == StatusCode::NOT_FOUND && has_not_found {
-                let props_json =
-                    enrich_props_json(br#"{"__bifrostNotFound":true}"#, params, raw_query, pathname)
-                        .map_err(|e| LoaderError::internal(e.to_string()))?;
+                let props_json = enrich_props_json(
+                    br#"{"__bifrostNotFound":true}"#,
+                    params,
+                    raw_query,
+                    pathname,
+                )
+                .map_err(|e| LoaderError::internal(e.to_string()))?;
                 return Ok(LoadedPage {
                     props_json,
                     document: Document::default().normalize().unwrap_or_default(),
