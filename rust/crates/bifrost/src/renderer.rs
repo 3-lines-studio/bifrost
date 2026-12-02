@@ -11,13 +11,14 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, Semaphore, mpsc};
 
 const FRAME_HEAD: u8 = 1;
 const FRAME_BODY: u8 = 2;
 const FRAME_DONE: u8 = 3;
 const FRAME_ERROR: u8 = 4;
 const MAX_FRAME_BYTES: usize = 16 << 20;
+const RESTART_COOLDOWN: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub enum RenderError {
@@ -45,8 +46,13 @@ pub struct RenderRequest<'a> {
 }
 
 pub enum RenderOutput {
-    /// Fast-path for single-buffer SSR (ideal for Svelte 5 string rendering).
+    /// Fast-path for single-buffer SSR (Svelte 5 and single-chunk renders).
     Buffered { head: Bytes, body: Bytes },
+    /// Progressive streaming path for multi-chunk SSR (e.g. React Suspense).
+    Stream {
+        head: Bytes,
+        body: mpsc::Receiver<Result<Bytes, RenderError>>,
+    },
 }
 
 /// Core SSR engine interface. Production uses [`BunIpcRenderer`], development
@@ -62,7 +68,8 @@ pub trait Renderer: Send + Sync {
 }
 
 // ---------------------------------------------------------------------------
-// Production: BunIpcRenderer (length-prefixed binary frames over Unix socket)
+// Production: BunIpcRenderer (auto-restart, bounded queue wait, cancel-safe,
+// shared-socket attach, compiled binary mode, buffered + streaming output)
 // ---------------------------------------------------------------------------
 
 struct PooledConn {
@@ -70,44 +77,83 @@ struct PooledConn {
     payload: Vec<u8>,
 }
 
-struct BunWorker {
+#[derive(Clone)]
+struct SpawnSpec {
+    executable: String,
+    args: Vec<String>,
+    work_dir: PathBuf,
+}
+
+struct WorkerState {
     socket: PathBuf,
-    _child: Mutex<Child>,
-    gate: Semaphore,
-    idle: Mutex<Vec<PooledConn>>,
+    _child: Option<Child>,
+    idle: Vec<PooledConn>,
+    last_restart: Option<Instant>,
+}
+
+struct BunWorker {
+    idx: usize,
+    spawn: Option<SpawnSpec>,
+    gate: Arc<Semaphore>,
+    state: Mutex<WorkerState>,
 }
 
 impl BunWorker {
-    async fn start(
-        bun_bin: &str,
-        script: &Path,
-        work_dir: &Path,
-        idx: usize,
-    ) -> Result<Self, String> {
-        let pid = std::process::id();
-        let socket = std::env::temp_dir().join(format!("bifrost-rs-{pid}-{idx}.sock"));
-        let _ = std::fs::remove_file(&socket);
-
-        let child = Command::new(bun_bin)
-            .arg(script)
-            .current_dir(work_dir)
-            .env("BIFROST_SOCKET", &socket)
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("spawn bun worker: {e}"))?;
-
-        let worker = Self {
-            socket,
-            _child: Mutex::new(child),
-            gate: Semaphore::new(1),
-            idle: Mutex::new(Vec::with_capacity(4)),
-        };
-        worker.wait_healthy().await?;
-        Ok(worker)
+    async fn start(spawn: SpawnSpec, idx: usize) -> Result<Self, String> {
+        let (socket, child) = Self::spawn_process(&spawn, idx).await?;
+        Ok(Self {
+            idx,
+            spawn: Some(spawn),
+            gate: Arc::new(Semaphore::new(1)),
+            state: Mutex::new(WorkerState {
+                socket,
+                _child: Some(child),
+                idle: Vec::with_capacity(4),
+                last_restart: None,
+            }),
+        })
     }
 
-    async fn ping(&self) -> Result<(), RenderError> {
-        let mut stream = UnixStream::connect(&self.socket)
+    async fn attach(socket: PathBuf) -> Result<Self, String> {
+        Self::wait_healthy_socket(&socket).await?;
+        Ok(Self {
+            idx: 0,
+            spawn: None,
+            gate: Arc::new(Semaphore::new(1)),
+            state: Mutex::new(WorkerState {
+                socket,
+                _child: None,
+                idle: Vec::with_capacity(4),
+                last_restart: None,
+            }),
+        })
+    }
+
+    async fn spawn_process(spawn: &SpawnSpec, idx: usize) -> Result<(PathBuf, Child), String> {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let socket = std::env::temp_dir().join(format!("bifrost-rs-{pid}-{idx}-{seq}.sock"));
+        let _ = std::fs::remove_file(&socket);
+
+        let mut cmd = Command::new(&spawn.executable);
+        cmd.args(&spawn.args)
+            .current_dir(&spawn.work_dir)
+            .env("BIFROST_SOCKET", &socket)
+            .kill_on_drop(true);
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("spawn renderer worker {}: {e}", spawn.executable))?;
+
+        if let Err(err) = Self::wait_healthy_socket(&socket).await {
+            let _ = std::fs::remove_file(&socket);
+            return Err(err);
+        }
+        Ok((socket, child))
+    }
+
+    async fn ping_socket(socket: &Path) -> Result<(), RenderError> {
+        let mut stream = UnixStream::connect(socket)
             .await
             .map_err(|e| RenderError::Transport(e.to_string()))?;
         stream
@@ -128,25 +174,33 @@ impl BunWorker {
         Ok(())
     }
 
-    async fn wait_healthy(&self) -> Result<(), String> {
+    async fn wait_healthy_socket(socket: &Path) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            if self.ping().await.is_ok() {
+            if Self::ping_socket(socket).await.is_ok() {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         Err(format!(
-            "bun worker did not become healthy on {:?}",
-            self.socket
+            "renderer worker did not become healthy on {socket:?}"
         ))
     }
 
+    async fn ping(&self) -> Result<(), RenderError> {
+        let socket = self.state.lock().await.socket.clone();
+        Self::ping_socket(&socket).await
+    }
+
     async fn acquire_conn(&self) -> Result<PooledConn, RenderError> {
-        if let Some(conn) = self.idle.lock().await.pop() {
-            return Ok(conn);
-        }
-        let stream = UnixStream::connect(&self.socket)
+        let socket = {
+            let mut guard = self.state.lock().await;
+            if let Some(conn) = guard.idle.pop() {
+                return Ok(conn);
+            }
+            guard.socket.clone()
+        };
+        let stream = UnixStream::connect(&socket)
             .await
             .map_err(|e| RenderError::Transport(e.to_string()))?;
         Ok(PooledConn {
@@ -159,67 +213,189 @@ impl BunWorker {
         if conn.payload.capacity() > 256 * 1024 {
             conn.payload = Vec::new();
         }
-        let mut guard = self.idle.lock().await;
-        if guard.len() < 8 {
-            guard.push(conn);
+        let mut guard = self.state.lock().await;
+        if guard.idle.len() < 8 {
+            guard.idle.push(conn);
         }
     }
 
-    async fn render(&self, encoded_req: &[u8]) -> Result<RenderOutput, RenderError> {
-        let _permit = self
-            .gate
-            .acquire()
+    /// Recovers after a transport failure: drops pooled connections and, for
+    /// self-managed workers, spawns a replacement process (rate-limited).
+    async fn recover(&self) {
+        let mut guard = self.state.lock().await;
+        guard.idle.clear();
+        let Some(ref spawn) = self.spawn else {
+            return;
+        };
+        if let Some(last) = guard.last_restart
+            && last.elapsed() < RESTART_COOLDOWN
+        {
+            return;
+        }
+        guard.last_restart = Some(Instant::now());
+        let old_socket = guard.socket.clone();
+        guard._child = None; // kill_on_drop terminates crashed/wedged process
+        let _ = std::fs::remove_file(&old_socket);
+        if let Ok((new_socket, new_child)) = Self::spawn_process(spawn, self.idx).await {
+            guard.socket = new_socket;
+            guard._child = Some(new_child);
+        }
+    }
+
+    async fn render(self: &Arc<Self>, encoded_req: &[u8]) -> Result<RenderOutput, RenderError> {
+        let permit = Arc::clone(&self.gate)
+            .acquire_owned()
             .await
             .map_err(|_| RenderError::Transport("worker closed".into()))?;
 
-        let mut conn = self.acquire_conn().await?;
-        conn.reader
-            .get_mut()
-            .write_all(encoded_req)
-            .await
-            .map_err(|e| RenderError::Transport(e.to_string()))?;
+        // If this future is dropped mid-render (client disconnect / cancellation),
+        // `conn` is dropped immediately, closing the Unix socket and triggering
+        // Bun's AbortController without returning a dirty socket to the idle pool.
+        let mut conn = match self.acquire_conn().await {
+            Ok(c) => c,
+            Err(err) => {
+                self.recover().await;
+                return Err(err);
+            }
+        };
+
+        if let Err(e) = conn.reader.get_mut().write_all(encoded_req).await {
+            drop(conn);
+            self.recover().await;
+            return Err(RenderError::Transport(e.to_string()));
+        }
 
         let mut head = Bytes::new();
-        let mut body = BytesMut::new();
+        let mut first_body: Option<Bytes> = None;
         let mut hdr = [0u8; 5];
 
         loop {
-            conn.reader
-                .read_exact(&mut hdr)
-                .await
-                .map_err(|e| RenderError::Transport(e.to_string()))?;
+            if let Err(e) = conn.reader.read_exact(&mut hdr).await {
+                drop(conn);
+                self.recover().await;
+                return Err(RenderError::Transport(e.to_string()));
+            }
             let kind = hdr[0];
             let size = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
             if size > MAX_FRAME_BYTES {
+                drop(conn);
+                self.recover().await;
                 return Err(RenderError::Transport("frame exceeds limit".into()));
             }
             conn.payload.resize(size, 0);
-            if size > 0 {
-                conn.reader
-                    .read_exact(&mut conn.payload)
-                    .await
-                    .map_err(|e| RenderError::Transport(e.to_string()))?;
+            if size > 0
+                && let Err(e) = conn.reader.read_exact(&mut conn.payload).await
+            {
+                drop(conn);
+                self.recover().await;
+                return Err(RenderError::Transport(e.to_string()));
             }
+
             match kind {
                 FRAME_HEAD => {
                     head = Bytes::copy_from_slice(&conn.payload);
                 }
                 FRAME_BODY => {
-                    body.put_slice(&conn.payload);
+                    let chunk = Bytes::copy_from_slice(&conn.payload);
+                    if first_body.is_none() {
+                        first_body = Some(chunk);
+                    } else {
+                        // Second body chunk arrived: switch seamlessly to progressive streaming
+                        // while holding `permit` until FRAME_DONE or receiver drop.
+                        let (tx, rx) = mpsc::channel(16);
+                        let first = first_body.take().unwrap();
+                        let _ = tx.send(Ok(first)).await;
+                        let _ = tx.send(Ok(chunk)).await;
+                        let worker = Arc::clone(self);
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let mut hdr = [0u8; 5];
+                            loop {
+                                if tx.is_closed() {
+                                    // Downstream HTTP client disconnected: drop socket to abort Bun.
+                                    return;
+                                }
+                                if let Err(e) = conn.reader.read_exact(&mut hdr).await {
+                                    let _ =
+                                        tx.send(Err(RenderError::Transport(e.to_string()))).await;
+                                    drop(conn);
+                                    worker.recover().await;
+                                    return;
+                                }
+                                let kind = hdr[0];
+                                let size =
+                                    u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                                if size > MAX_FRAME_BYTES {
+                                    let _ = tx
+                                        .send(Err(RenderError::Transport(
+                                            "frame exceeds limit".into(),
+                                        )))
+                                        .await;
+                                    drop(conn);
+                                    worker.recover().await;
+                                    return;
+                                }
+                                conn.payload.resize(size, 0);
+                                if size > 0
+                                    && let Err(e) = conn.reader.read_exact(&mut conn.payload).await
+                                {
+                                    let _ =
+                                        tx.send(Err(RenderError::Transport(e.to_string()))).await;
+                                    drop(conn);
+                                    worker.recover().await;
+                                    return;
+                                }
+                                match kind {
+                                    FRAME_BODY => {
+                                        let chunk = Bytes::copy_from_slice(&conn.payload);
+                                        if tx.send(Ok(chunk)).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    FRAME_DONE => {
+                                        worker.release_conn(conn).await;
+                                        return;
+                                    }
+                                    FRAME_ERROR => {
+                                        let msg =
+                                            String::from_utf8_lossy(&conn.payload).into_owned();
+                                        worker.release_conn(conn).await;
+                                        let _ = tx.send(Err(RenderError::Remote(msg))).await;
+                                        return;
+                                    }
+                                    other => {
+                                        drop(conn);
+                                        worker.recover().await;
+                                        let _ = tx
+                                            .send(Err(RenderError::Transport(format!(
+                                                "unknown frame kind {other}"
+                                            ))))
+                                            .await;
+                                        return;
+                                    }
+                                }
+                            }
+                        });
+                        return Ok(RenderOutput::Stream { head, body: rx });
+                    }
                 }
                 FRAME_DONE => {
                     self.release_conn(conn).await;
+                    drop(permit);
                     return Ok(RenderOutput::Buffered {
                         head,
-                        body: body.freeze(),
+                        body: first_body.unwrap_or_default(),
                     });
                 }
                 FRAME_ERROR => {
                     let msg = String::from_utf8_lossy(&conn.payload).into_owned();
                     self.release_conn(conn).await;
+                    drop(permit);
                     return Err(RenderError::Remote(msg));
                 }
                 other => {
+                    drop(conn);
+                    self.recover().await;
                     return Err(RenderError::Transport(format!(
                         "unknown frame kind {other}"
                     )));
@@ -231,7 +407,11 @@ impl BunWorker {
 
 impl Drop for BunWorker {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.socket);
+        if self.spawn.is_some()
+            && let Ok(guard) = self.state.try_lock()
+        {
+            let _ = std::fs::remove_file(&guard.socket);
+        }
     }
 }
 
@@ -239,9 +419,11 @@ pub struct BunIpcRenderer {
     workers: Vec<Arc<BunWorker>>,
     next: AtomicUsize,
     queue_gate: Semaphore,
+    queue_wait: Duration,
 }
 
 impl BunIpcRenderer {
+    /// Starts `concurrency` isolated Bun workers running `script` (`--host-bun`).
     pub async fn start(
         bun_bin: &str,
         script: &Path,
@@ -249,17 +431,73 @@ impl BunIpcRenderer {
         concurrency: usize,
         max_queue: usize,
     ) -> Result<Self, String> {
+        Self::start_command(
+            bun_bin,
+            vec![script.to_string_lossy().into_owned()],
+            work_dir,
+            concurrency,
+            max_queue,
+            Duration::from_secs(2),
+        )
+        .await
+    }
+
+    /// Starts `concurrency` isolated compiled renderer binaries (`--embed-bun`).
+    pub async fn start_binary(
+        binary: &Path,
+        work_dir: &Path,
+        concurrency: usize,
+        max_queue: usize,
+    ) -> Result<Self, String> {
+        Self::start_command(
+            &binary.to_string_lossy(),
+            Vec::new(),
+            work_dir,
+            concurrency,
+            max_queue,
+            Duration::from_secs(2),
+        )
+        .await
+    }
+
+    /// Attaches to an externally supervised Bun renderer listening on `socket`
+    /// (`BIFROST_RENDERER_SOCKET`). Caps concurrency to 1 worker.
+    pub async fn attach_socket(
+        socket: impl Into<PathBuf>,
+        max_queue: usize,
+    ) -> Result<Self, String> {
+        let worker = Arc::new(BunWorker::attach(socket.into()).await?);
+        Ok(Self {
+            workers: vec![worker],
+            next: AtomicUsize::new(0),
+            queue_gate: Semaphore::new(1 + max_queue),
+            queue_wait: Duration::from_secs(2),
+        })
+    }
+
+    pub async fn start_command(
+        executable: &str,
+        args: Vec<String>,
+        work_dir: &Path,
+        concurrency: usize,
+        max_queue: usize,
+        queue_wait: Duration,
+    ) -> Result<Self, String> {
         let count = concurrency.max(1);
+        let spec = SpawnSpec {
+            executable: executable.to_string(),
+            args,
+            work_dir: work_dir.to_path_buf(),
+        };
         let mut workers = Vec::with_capacity(count);
         for idx in 0..count {
-            workers.push(Arc::new(
-                BunWorker::start(bun_bin, script, work_dir, idx).await?,
-            ));
+            workers.push(Arc::new(BunWorker::start(spec.clone(), idx).await?));
         }
         Ok(Self {
             workers,
             next: AtomicUsize::new(0),
             queue_gate: Semaphore::new(count + max_queue),
+            queue_wait,
         })
     }
 }
@@ -298,10 +536,14 @@ impl Renderer for BunIpcRenderer {
         req: RenderRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<RenderOutput, RenderError>> + Send + 'a>> {
         Box::pin(async move {
-            let _q_permit = self
-                .queue_gate
-                .try_acquire()
-                .map_err(|_| RenderError::Overloaded)?;
+            // Bounded wait up to `queue_wait` (default 2s) before returning Overloaded (503).
+            let _q_permit = match self.queue_gate.try_acquire() {
+                Ok(permit) => permit,
+                Err(_) => tokio::time::timeout(self.queue_wait, self.queue_gate.acquire())
+                    .await
+                    .map_err(|_| RenderError::Overloaded)?
+                    .map_err(|_| RenderError::Overloaded)?,
+            };
             let encoded = encode_framed_request(&req)?;
             let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.workers.len();
             self.workers[idx].render(&encoded).await

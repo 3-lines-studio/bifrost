@@ -17,10 +17,17 @@ import (
 )
 
 type rustPageMeta struct {
-	HasLoader bool
-	HasStatic bool
-	Mode      string
-	Cache     string
+	HasLoader      bool
+	HasStatic      bool
+	Mode           string
+	Cache          string
+	TypedPropsName string
+}
+
+type rustServerMeta struct {
+	File         string
+	HasConfigure bool
+	HasServe     bool
 }
 
 type rustDir struct {
@@ -34,10 +41,14 @@ type rustDir struct {
 
 var (
 	rustPubLoadRe       = regexp.MustCompile(`(?m)^\s*pub\s+(?:async\s+)?fn\s+load\b`)
+	rustLoadPropsTypeRe = regexp.MustCompile(`pub\s+(?:async\s+)?fn\s+load\b[^{]*->\s*Result\s*<\s*(?:bifrost::)?PageData\s*<\s*([A-Z][A-Za-z0-9_]*)\s*>`)
+	rustDeriveTSRe      = regexp.MustCompile(`#\[\s*derive\s*\([^)]*\b(?:bifrost::)?TS\b[^)]*\)\s*\]`)
 	rustPubStaticRe     = regexp.MustCompile(`(?m)^\s*pub\s+(?:async\s+)?fn\s+static_pages\b`)
 	rustPubModeRe       = regexp.MustCompile(`(?m)^\s*pub\s+const\s+MODE\s*:\s*&str\s*=\s*"([^"]*)"`)
 	rustPubCacheRe      = regexp.MustCompile(`(?m)^\s*pub\s+const\s+CACHE\s*:\s*&str\s*=\s*"([^"]*)"`)
 	rustPubMiddlewareRe = regexp.MustCompile(`(?m)^\s*pub\s+(?:async\s+)?fn\s+middleware\b`)
+	rustPubConfigureRe  = regexp.MustCompile(`(?m)^\s*pub\s+fn\s+configure\b`)
+	rustPubServeRe      = regexp.MustCompile(`(?m)^\s*pub\s+async\s+fn\s+serve\b`)
 )
 
 func rustMethodRegex(method string) *regexp.Regexp {
@@ -83,7 +94,29 @@ func inspectRustPage(filePath string) (rustPageMeta, error) {
 	if m := rustPubCacheRe.FindStringSubmatch(text); len(m) == 2 {
 		meta.Cache = m[1]
 	}
+	if meta.HasLoader && rustDeriveTSRe.MatchString(text) {
+		if m := rustLoadPropsTypeRe.FindStringSubmatch(text); len(m) == 2 {
+			meta.TypedPropsName = m[1]
+		}
+	}
 	return meta, nil
+}
+
+func inspectRustServer(routeRoot string) (rustServerMeta, error) {
+	file := filepath.Join(routeRoot, "server.rs")
+	if !fileExists(file) {
+		return rustServerMeta{}, nil
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return rustServerMeta{}, err
+	}
+	text := string(data)
+	return rustServerMeta{
+		File:         file,
+		HasConfigure: rustPubConfigureRe.MatchString(text),
+		HasServe:     rustPubServeRe.MatchString(text),
+	}, nil
 }
 
 func discoverRustDirs(root string) ([]rustDir, error) {
@@ -259,7 +292,11 @@ func prepareRustAppRouter(projectRoot, routeRoot string, renderConcurrency, rend
 		}
 	}
 
-	if err := writeRustAppRouterEntry(projectRoot, generated, routes, pageFiles, pageMetas, rustDirs, renderConcurrency, renderQueue); err != nil {
+	serverMeta, err := inspectRustServer(routeRoot)
+	if err != nil {
+		return appRouter{}, err
+	}
+	if err := writeRustAppRouterEntry(projectRoot, generated, routes, pageFiles, pageMetas, rustDirs, serverMeta, renderConcurrency, renderQueue); err != nil {
 		return appRouter{}, err
 	}
 
@@ -295,6 +332,7 @@ func writeRustAppRouterEntry(
 	pageFiles []string,
 	pageMetas []rustPageMeta,
 	rustDirs []rustDir,
+	serverMeta rustServerMeta,
 	renderConcurrency, renderQueue int,
 ) error {
 	var out strings.Builder
@@ -314,6 +352,9 @@ func writeRustAppRouterEntry(
 		if dir.Middleware != "" {
 			fmt.Fprintf(&out, "#[path = %s]\nmod __bifrost_mw_%d;\n", strconv.Quote(dir.Middleware), i)
 		}
+	}
+	if serverMeta.File != "" && (serverMeta.HasConfigure || serverMeta.HasServe) {
+		fmt.Fprintf(&out, "#[allow(dead_code)]\n#[path = %s]\nmod __bifrost_server;\n", strconv.Quote(serverMeta.File))
 	}
 	out.WriteString("\n#[tokio::main]\nasync fn main() -> Result<(), Box<dyn std::error::Error>> {\n")
 	fmt.Fprintf(&out, "    let mut builder = bifrost::Bifrost::builder()\n        .framework(%s)\n        .source_root(%s)\n        .assets(&BIFROST_ASSETS);\n",
@@ -393,6 +434,9 @@ func writeRustAppRouterEntry(
 		if pageMetas[i].Cache != "" {
 			fmt.Fprintf(&out, "    builder = builder.with_cache(%s);\n", strconv.Quote(pageMetas[i].Cache))
 		}
+		if pageMetas[i].TypedPropsName != "" {
+			fmt.Fprintf(&out, "    builder = builder.with_props_type::<__bifrost_page_%d::%s>();\n", i, pageMetas[i].TypedPropsName)
+		}
 	}
 
 	out.WriteString("\n    let app = builder.build().await?;\n")
@@ -410,6 +454,10 @@ func writeRustAppRouterEntry(
 		fmt.Fprintf(&out, "        .route(%s, axum::routing::MethodRouter::new()%s)\n", strconv.Quote(axumPat), strings.Join(methods, ""))
 	}
 	out.WriteString("        .merge(app.router());\n\n")
+
+	if serverMeta.HasConfigure {
+		out.WriteString("    router = __bifrost_server::configure(router);\n")
+	}
 
 	// Apply directory-scoped middleware (innermost first so outermost runs first)
 	for i := len(rustDirs) - 1; i >= 0; i-- {
@@ -432,7 +480,12 @@ func writeRustAppRouterEntry(
 		}
 	}
 
-	out.WriteString("\n    bifrost::serve(app.resolve_markdown(router)).await?;\n")
+	out.WriteString("    router = router.layer(axum::middleware::from_fn(bifrost::redirect_trailing_slash));\n")
+	if serverMeta.HasServe {
+		out.WriteString("\n    __bifrost_server::serve(app.resolve_markdown(router)).await?;\n")
+	} else {
+		out.WriteString("\n    bifrost::serve(app.resolve_markdown(router)).await?;\n")
+	}
 	out.WriteString("    Ok(())\n")
 	out.WriteString("}\n")
 

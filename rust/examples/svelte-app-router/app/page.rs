@@ -1,11 +1,12 @@
 use axum::extract::{Query, Request};
 use axum::RequestExt;
-use bifrost::{LoaderError, PageData};
+use bifrost::{LoaderError, PageData, TS};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
-#[derive(Serialize)]
+#[derive(Serialize, TS)]
+#[ts(crate = "bifrost::ts_rs")]
 pub struct HomeProps {
     pub name: String,
     pub count: i64,

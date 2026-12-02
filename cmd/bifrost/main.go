@@ -156,7 +156,7 @@ func runBuild(args []string) error {
 			return err
 		}
 		if *ociOutput != "" {
-			built, err := builder.CargoBuildBinary(ctx, projectRoot, true)
+			built, err := builder.CargoBuildBinaryForTarget(ctx, projectRoot, true, targetOS, targetArch)
 			if err != nil {
 				return err
 			}
@@ -211,7 +211,7 @@ func runBuild(args []string) error {
 
 func compileBinary(ctx context.Context, dir, pkg, outputPath, targetOS, targetArch string) error {
 	if cargoDir, ok := builder.IsCargoProject(dir, pkg); ok {
-		built, err := builder.CargoBuildBinary(ctx, cargoDir, true)
+		built, err := builder.CargoBuildBinaryForTarget(ctx, cargoDir, true, targetOS, targetArch)
 		if err != nil {
 			return err
 		}

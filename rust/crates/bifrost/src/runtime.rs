@@ -1,7 +1,10 @@
 use crate::dochtml::{ASSET_PREFIX, DEV_PREFIX, Shell, escape_script_json};
 use crate::error::{Error, LoaderError};
+use crate::hooks::{Hooks, LoadEvent, RenderEvent};
 use crate::markdown::{MarkdownMatcher, MarkdownRequested, accepts_markdown, html_to_markdown};
-use crate::protocol::{DocumentAttributes, FileRef, Manifest, RuntimeLimits, SCHEMA};
+use crate::protocol::{
+    DEFAULT_MAX_MARKDOWN_BYTES, DocumentAttributes, FileRef, Manifest, RuntimeLimits, SCHEMA,
+};
 use crate::renderer::{
     BunIpcRenderer, RenderError, RenderOutput, RenderRequest, Renderer, ViteDevRenderer,
 };
@@ -15,19 +18,25 @@ use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use http_body_util::{BodyExt, Full};
+use hyper::body::{Body as HttpBody, Frame};
 use hyper_util::rt::TokioIo;
 use include_dir::Dir;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 
 const DEFAULT_CACHE_CONTROL: &str = "private, no-cache, no-store, max-age=0, must-revalidate";
 pub const NAVIGATION_MEDIA_TYPE: &str = "application/vnd.bifrost.navigation+json";
+const RUNTIME_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 pub struct LoadedPage {
     pub props_json: Vec<u8>,
@@ -177,6 +186,8 @@ fn serve_artifact(
     artifact: &PreparedArtifact,
     req_headers: &HeaderMap,
     cache_control: &'static str,
+    hooks: &Hooks,
+    is_public: bool,
 ) -> Response {
     let ae = req_headers
         .get(header::ACCEPT_ENCODING)
@@ -207,7 +218,52 @@ fn serve_artifact(
     if let Some(ref enc) = variant.encoding {
         builder = builder.header(header::CONTENT_ENCODING, enc.clone());
     }
+    if let Some(ref hook) = hooks.asset_headers
+        && let Some(h) = builder.headers_mut()
+    {
+        hook(h, is_public);
+    }
     builder.body(Body::from(variant.data.clone())).unwrap()
+}
+
+/// Progressive HTTP body streaming `<preamble>`, body chunks from Bun, and `<suffix>`.
+struct StreamingPageBody {
+    preamble: Option<Bytes>,
+    chunks: mpsc::Receiver<Result<Bytes, RenderError>>,
+    suffix: Option<Bytes>,
+    done: bool,
+}
+
+impl HttpBody for StreamingPageBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if let Some(pre) = self.preamble.take() {
+            return Poll::Ready(Some(Ok(Frame::data(pre))));
+        }
+        if self.done {
+            return Poll::Ready(None);
+        }
+        match self.chunks.poll_recv(cx) {
+            Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
+            Poll::Ready(Some(Err(err))) => {
+                self.done = true;
+                Poll::Ready(Some(Err(std::io::Error::other(err.to_string()))))
+            }
+            Poll::Ready(None) => {
+                self.done = true;
+                match self.suffix.take() {
+                    Some(suf) => Poll::Ready(Some(Ok(Frame::data(suf)))),
+                    None => Poll::Ready(None),
+                }
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -220,12 +276,14 @@ struct NavigationPage<'a> {
 }
 
 struct ServerRouteState {
+    pattern: String,
     renderer: Arc<dyn Renderer>,
     entry: String,
     shell: Shell,
     loader: Option<BoxLoader>,
     cache_control: String,
     limits: RuntimeLimits,
+    hooks: Hooks,
     navigation_view: Option<String>,
     navigation_build: Option<String>,
 }
@@ -245,10 +303,21 @@ async fn handle_server_route(State(state): State<Arc<ServerRouteState>>, req: Re
         req.extensions().get::<MarkdownRequested>().is_some() || accepts_markdown(accept_header);
 
     let loaded = match &state.loader {
-        Some(loader) => match loader(req).await {
-            Ok(page) => page,
-            Err(err) => return err.into_response(),
-        },
+        Some(loader) => {
+            let load_started = (!state.hooks.load_hooks.is_empty()).then(Instant::now);
+            let res = loader(req).await;
+            if let Some(started) = load_started {
+                state.hooks.observe_load(&LoadEvent {
+                    pattern: state.pattern.clone(),
+                    duration: started.elapsed(),
+                    error: res.as_ref().err().map(ToString::to_string),
+                });
+            }
+            match res {
+                Ok(page) => page,
+                Err(err) => return err.into_response(),
+            }
+        }
         None => LoadedPage {
             props_json: b"{}".to_vec(),
             document: DocumentAttributes {
@@ -262,7 +331,7 @@ async fn handle_server_route(State(state): State<Arc<ServerRouteState>>, req: Re
     };
 
     if loaded.props_json.len() > state.limits.max_props_bytes {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "page props exceed limit").into_response();
+        return render_error_response(&state, "page props exceed limit");
     }
     let safe_json = escape_script_json(&loaded.props_json);
 
@@ -272,23 +341,30 @@ async fn handle_server_route(State(state): State<Arc<ServerRouteState>>, req: Re
         head_only: is_navigation,
     };
 
-    match state.renderer.render(render_req).await {
+    let render_started = (!state.hooks.render_hooks.is_empty()).then(Instant::now);
+    let render_res = state.renderer.render(render_req).await;
+    if let Some(started) = render_started {
+        state.hooks.observe_render(&RenderEvent {
+            pattern: state.pattern.clone(),
+            duration: started.elapsed(),
+            error: render_res.as_ref().err().map(ToString::to_string),
+        });
+    }
+
+    match render_res {
         Ok(RenderOutput::Buffered { head, body }) => {
             if head.len() > state.limits.max_head_bytes {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "renderer head exceeds limit",
-                )
-                    .into_response();
+                return render_error_response(&state, "renderer head exceeds limit");
             }
 
             if is_markdown {
+                if body.len() > DEFAULT_MAX_MARKDOWN_BYTES {
+                    return render_error_response(&state, "markdown body exceeds limit");
+                }
                 let html_str = String::from_utf8_lossy(&body);
                 let md = match html_to_markdown(&html_str) {
                     Ok(m) => m,
-                    Err(e) => {
-                        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-                    }
+                    Err(e) => return render_error_response(&state, &e.to_string()),
                 };
                 return Response::builder()
                     .status(loaded.status)
@@ -301,42 +377,7 @@ async fn handle_server_route(State(state): State<Arc<ServerRouteState>>, req: Re
             }
 
             if is_navigation {
-                let props_str = match std::str::from_utf8(&safe_json) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-                    }
-                };
-                let raw_props =
-                    match serde_json::value::RawValue::from_string(props_str.to_string()) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-                                .into_response();
-                        }
-                    };
-                let head_str = String::from_utf8_lossy(&head);
-                let payload = NavigationPage {
-                    build: state.navigation_build.as_deref().unwrap_or(""),
-                    view: state.navigation_view.as_deref().unwrap_or(""),
-                    props: &raw_props,
-                    document: &loaded.document,
-                    head: &head_str,
-                };
-                let json = match serde_json::to_vec(&payload) {
-                    Ok(j) => Bytes::from(j),
-                    Err(e) => {
-                        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-                    }
-                };
-                return build_encoded_response(
-                    loaded.status,
-                    NAVIGATION_MEDIA_TYPE,
-                    "no-store",
-                    &loaded.headers,
-                    json,
-                    want_gzip,
-                );
+                return build_navigation_response(&state, &loaded, &head, &safe_json, want_gzip);
             }
 
             let html = state
@@ -351,9 +392,71 @@ async fn handle_server_route(State(state): State<Arc<ServerRouteState>>, req: Re
                 want_gzip,
             )
         }
-        Err(RenderError::Overloaded) => {
-            (StatusCode::SERVICE_UNAVAILABLE, "renderer busy").into_response()
+        Ok(RenderOutput::Stream { head, mut body }) => {
+            if head.len() > state.limits.max_head_bytes {
+                return render_error_response(&state, "renderer head exceeds limit");
+            }
+
+            if is_markdown {
+                let mut collected = Vec::new();
+                while let Some(chunk) = body.recv().await {
+                    match chunk {
+                        Ok(bytes) => {
+                            if collected.len() + bytes.len() > DEFAULT_MAX_MARKDOWN_BYTES {
+                                return render_error_response(
+                                    &state,
+                                    "markdown body exceeds limit",
+                                );
+                            }
+                            collected.extend_from_slice(&bytes);
+                        }
+                        Err(e) => return render_error_response(&state, &e.to_string()),
+                    }
+                }
+                let html_str = String::from_utf8_lossy(&collected);
+                let md = match html_to_markdown(&html_str) {
+                    Ok(m) => m,
+                    Err(e) => return render_error_response(&state, &e.to_string()),
+                };
+                return Response::builder()
+                    .status(loaded.status)
+                    .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8")
+                    .header(header::CACHE_CONTROL, state.cache_control.as_str())
+                    .header(header::VARY, "Accept")
+                    .header(header::CONTENT_LENGTH, md.len())
+                    .body(Body::from(md))
+                    .unwrap();
+            }
+
+            if is_navigation {
+                return build_navigation_response(&state, &loaded, &head, &safe_json, want_gzip);
+            }
+
+            let preamble = state.shell.render_preamble(&head, &loaded.document);
+            let suffix = state.shell.render_suffix(&safe_json, &loaded.document);
+            let stream = StreamingPageBody {
+                preamble: Some(preamble),
+                chunks: body,
+                suffix: Some(suffix),
+                done: false,
+            };
+            let mut builder = Response::builder()
+                .status(loaded.status)
+                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                .header(header::CACHE_CONTROL, state.cache_control.as_str())
+                .header(header::VARY, "Accept");
+            if let Some(headers_mut) = builder.headers_mut() {
+                for (name, value) in &loaded.headers {
+                    headers_mut.append(name, value.clone());
+                }
+            }
+            builder.body(Body::new(stream)).unwrap()
         }
+        Err(RenderError::Overloaded) => Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header(header::RETRY_AFTER, "1")
+            .body(Body::from("renderer busy"))
+            .unwrap(),
         Err(err) => {
             if loaded.error_fallbacks > 0 {
                 let is_dev = std::env::var("BIFROST_DEV_DIR")
@@ -403,9 +506,53 @@ async fn handle_server_route(State(state): State<Arc<ServerRouteState>>, req: Re
                     }
                 }
             }
-            (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response()
+            render_error_response(&state, &err.to_string())
         }
     }
+}
+
+fn render_error_response(state: &ServerRouteState, message: &str) -> Response {
+    if let Some(ref handler) = state.hooks.error_handler {
+        return handler(&state.pattern, message);
+    }
+    (StatusCode::INTERNAL_SERVER_ERROR, message.to_string()).into_response()
+}
+
+fn build_navigation_response(
+    state: &ServerRouteState,
+    loaded: &LoadedPage,
+    head: &[u8],
+    safe_json: &[u8],
+    want_gzip: bool,
+) -> Response {
+    let props_str = match std::str::from_utf8(safe_json) {
+        Ok(s) => s,
+        Err(e) => return render_error_response(state, &e.to_string()),
+    };
+    let raw_props = match serde_json::value::RawValue::from_string(props_str.to_string()) {
+        Ok(r) => r,
+        Err(e) => return render_error_response(state, &e.to_string()),
+    };
+    let head_str = String::from_utf8_lossy(head);
+    let payload = NavigationPage {
+        build: state.navigation_build.as_deref().unwrap_or(""),
+        view: state.navigation_view.as_deref().unwrap_or(""),
+        props: &raw_props,
+        document: &loaded.document,
+        head: &head_str,
+    };
+    let json = match serde_json::to_vec(&payload) {
+        Ok(j) => Bytes::from(j),
+        Err(e) => return render_error_response(state, &e.to_string()),
+    };
+    build_encoded_response(
+        loaded.status,
+        NAVIGATION_MEDIA_TYPE,
+        "no-store",
+        &loaded.headers,
+        json,
+        want_gzip,
+    )
 }
 
 fn build_encoded_response(
@@ -478,6 +625,20 @@ async fn handle_dev_static_route(
                 .header(header::CACHE_CONTROL, "no-store")
                 .header(header::CONTENT_LENGTH, html.len())
                 .body(Body::from(html))
+                .unwrap()
+        }
+        Ok(RenderOutput::Stream { head, body }) => {
+            let stream = StreamingPageBody {
+                preamble: Some(state.shell.render_preamble(&head, doc)),
+                chunks: body,
+                suffix: Some(state.shell.render_suffix(&safe_json, doc)),
+                done: false,
+            };
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(Body::new(stream))
                 .unwrap()
         }
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
@@ -639,15 +800,6 @@ pub struct Runtime {
     pub router: Router,
     pub renderer: Option<Arc<dyn Renderer>>,
     pub markdown_matcher: Arc<MarkdownMatcher>,
-    _runtime_dir: Option<PathBuf>,
-}
-
-impl Drop for Runtime {
-    fn drop(&mut self) {
-        if let Some(ref dir) = self._runtime_dir {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
 }
 
 fn axum_pattern(pattern: &str) -> String {
@@ -662,13 +814,60 @@ fn axum_pattern(pattern: &str) -> String {
     } else {
         pattern.to_string()
     };
-    // Convert Go ServeMux wildcard `{name...}` to Axum 0.8 `{*name}`
     if let Some(open) = base.find('{')
         && let Some(rest) = base[open + 1..].strip_suffix("...}")
     {
         return format!("{}{{*{rest}}}", &base[..open]);
     }
     base
+}
+
+fn verify_file_ref(assets: &Dir<'_>, file: &FileRef) -> Result<(), Error> {
+    if file.hash.is_empty() {
+        return Ok(());
+    }
+    let embedded = assets
+        .get_file(&file.path)
+        .ok_or_else(|| Error::new(format!("missing artifact {}", file.path)))?;
+    let actual = hex::encode(Sha256::digest(embedded.contents()));
+    if actual != file.hash {
+        return Err(Error::new(format!(
+            "corrupt artifact {}: hash {actual} != manifest hash {}",
+            file.path, file.hash
+        )));
+    }
+    Ok(())
+}
+
+/// Validates SHA-256 digests of every artifact referenced in `manifest` against
+/// the embedded `assets` tree (matching Go's strict `validateManifest`).
+pub fn verify_manifest_hashes(assets: &Dir<'_>, manifest: &Manifest) -> Result<(), Error> {
+    if let Some(ref rt) = manifest.runtime {
+        verify_file_ref(assets, rt)?;
+    }
+    for view in &manifest.views {
+        if let Some(ref srv) = view.server {
+            verify_file_ref(assets, &srv.entry)?;
+            for imp in &srv.imports {
+                verify_file_ref(assets, imp)?;
+            }
+        }
+    }
+    for route in &manifest.routes {
+        for doc in &route.documents {
+            verify_file_ref(assets, &doc.file)?;
+        }
+    }
+    for f in &manifest.client_files {
+        verify_file_ref(assets, f)?;
+    }
+    for p in &manifest.public {
+        verify_file_ref(assets, &p.file)?;
+    }
+    for e in &manifest.encoded {
+        verify_file_ref(assets, &e.file)?;
+    }
+    Ok(())
 }
 
 fn extract_dir(dir: &Dir<'_>, dst: &Path) -> Result<(), Error> {
@@ -678,12 +877,43 @@ fn extract_dir(dir: &Dir<'_>, dst: &Path) -> Result<(), Error> {
         if let Some(parent) = out.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&out, file.contents())?;
+        // Skip rewrite if already present with identical size (warm cache hit)
+        if let Ok(meta) = std::fs::metadata(&out)
+            && meta.len() == file.contents().len() as u64
+        {
+            continue;
+        }
+        let tmp = out.with_extension(format!("tmp-{}", std::process::id()));
+        std::fs::write(&tmp, file.contents())?;
+        std::fs::rename(&tmp, &out)?;
     }
     for sub in dir.dirs() {
         extract_dir(sub, dst)?;
     }
     Ok(())
+}
+
+fn prune_stale_runtime_caches(base: &Path, keep_name: &str) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("bifrost-rs-cache-") || name_str == keep_name {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && let Ok(modified) = meta.modified()
+            && let Ok(age) = now.duration_since(modified)
+            && age > RUNTIME_RETENTION
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 fn entry_files_for_framework(framework: &str, view_id: &str) -> (String, String) {
@@ -708,6 +938,7 @@ pub async fn compile_runtime(
     render_concurrency: usize,
     render_queue: usize,
     limits: RuntimeLimits,
+    hooks: Hooks,
     custom_renderer: Option<Arc<dyn Renderer>>,
 ) -> Result<Runtime, Error> {
     let dev_dir = std::env::var("BIFROST_DEV_DIR")
@@ -739,6 +970,10 @@ pub async fn compile_runtime(
         )));
     }
 
+    if dev_dir.is_none() {
+        verify_manifest_hashes(assets, &manifest)?;
+    }
+
     let mut runtime_dir: Option<PathBuf> = None;
     let renderer: Option<Arc<dyn Renderer>> = if let Some(custom) = custom_renderer {
         Some(custom)
@@ -748,19 +983,66 @@ pub async fn compile_runtime(
         let r = ViteDevRenderer::attach(socket).await.map_err(Error::new)?;
         Some(Arc::new(r))
     } else if let Some(ref rt_file) = manifest.runtime {
-        let dir = std::env::temp_dir().join(format!("bifrost-rs-run-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let cache_key = &manifest.build_id[..manifest.build_id.len().min(16)];
+        let cache_name = format!("bifrost-rs-cache-{cache_key}");
+        let dir = std::env::temp_dir().join(&cache_name);
+        prune_stale_runtime_caches(&std::env::temp_dir(), &cache_name);
         if let Some(rt) = assets.get_dir("runtime") {
             extract_dir(rt, &dir)?;
         }
         if let Some(ssr) = assets.get_dir("ssr") {
             extract_dir(ssr, &dir)?;
         }
-        let script = dir.join(&rt_file.path);
-        let bun_bin = std::env::var("BIFROST_BUN").unwrap_or_else(|_| "bun".to_string());
-        let r = BunIpcRenderer::start(&bun_bin, &script, &dir, render_concurrency, render_queue)
+        let runtime_path = dir.join(&rt_file.path);
+
+        // Publish runtime script for external supervisor if BIFROST_RUNTIME_SCRIPT is set.
+        if let Ok(publish_to) = std::env::var("BIFROST_RUNTIME_SCRIPT")
+            && !publish_to.is_empty()
+            && let Some(embedded_rt) = assets.get_file(&rt_file.path)
+        {
+            let target = PathBuf::from(publish_to);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let tmp = target.with_extension(format!("tmp-{}", std::process::id()));
+            std::fs::write(&tmp, embedded_rt.contents())?;
+            std::fs::rename(&tmp, &target)?;
+        }
+
+        let r = if let Ok(shared_sock) = std::env::var("BIFROST_RENDERER_SOCKET")
+            && !shared_sock.is_empty()
+        {
+            if render_concurrency > 1 {
+                eprintln!(
+                    "bifrost: BIFROST_RENDERER_SOCKET caps render_concurrency={render_concurrency} to 1"
+                );
+            }
+            BunIpcRenderer::attach_socket(shared_sock, render_queue)
+                .await
+                .map_err(Error::new)?
+        } else if manifest.runtime_kind == "binary" {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&runtime_path)?.permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&runtime_path, perms)?;
+            }
+            BunIpcRenderer::start_binary(&runtime_path, &dir, render_concurrency, render_queue)
+                .await
+                .map_err(Error::new)?
+        } else {
+            let bun_bin = std::env::var("BIFROST_BUN").unwrap_or_else(|_| "bun".to_string());
+            BunIpcRenderer::start(
+                &bun_bin,
+                &runtime_path,
+                &dir,
+                render_concurrency,
+                render_queue,
+            )
             .await
-            .map_err(Error::new)?;
+            .map_err(Error::new)?
+        };
         runtime_dir = Some(dir);
         Some(Arc::new(r))
     } else {
@@ -816,9 +1098,12 @@ pub async fn compile_runtime(
                 styles: vec![],
                 imports: vec![],
             };
-            (Shell::new(&dev_assets, "")?, server_path)
+            (
+                Shell::new_for_framework(&dev_assets, "", framework)?,
+                server_path,
+            )
         } else {
-            let shell = Shell::new(&view.client, &asset_base)?;
+            let shell = Shell::new_for_framework(&view.client, &asset_base, framework)?;
             let entry = view
                 .server
                 .as_ref()
@@ -847,6 +1132,7 @@ pub async fn compile_runtime(
                     (None, None)
                 };
                 let state = Arc::new(ServerRouteState {
+                    pattern: decl.pattern.clone(),
                     renderer: r,
                     entry: server_entry,
                     shell,
@@ -854,6 +1140,7 @@ pub async fn compile_runtime(
                     cache_control: cache_control
                         .unwrap_or_else(|| DEFAULT_CACHE_CONTROL.to_string()),
                     limits,
+                    hooks: hooks.clone(),
                     navigation_view: nav_view,
                     navigation_build: nav_build,
                 });
@@ -897,13 +1184,21 @@ pub async fn compile_runtime(
                         docs.insert(doc.path.clone(), art);
                     }
                     let docs = Arc::new(docs);
+                    let route_hooks = hooks.clone();
                     router = router.route(
                         &route_pat,
                         get(move |req: Request| {
                             let docs = Arc::clone(&docs);
+                            let route_hooks = route_hooks.clone();
                             async move {
                                 match docs.get(req.uri().path()) {
-                                    Some(art) => serve_artifact(art, req.headers(), "no-cache"),
+                                    Some(art) => serve_artifact(
+                                        art,
+                                        req.headers(),
+                                        "no-cache",
+                                        &route_hooks,
+                                        false,
+                                    ),
                                     None => StatusCode::NOT_FOUND.into_response(),
                                 }
                             }
@@ -946,16 +1241,22 @@ pub async fn compile_runtime(
             client_assets.insert(file.path.clone(), art);
         }
         let client_assets = Arc::new(client_assets);
+        let asset_hooks = hooks.clone();
         router = router.route(
             &format!("{ASSET_PREFIX}{{*path}}"),
             get(
                 move |AxumPath(path): AxumPath<String>, headers: HeaderMap| {
                     let client_assets = Arc::clone(&client_assets);
+                    let asset_hooks = asset_hooks.clone();
                     async move {
                         match client_assets.get(&path) {
-                            Some(art) => {
-                                serve_artifact(art, &headers, "public, max-age=31536000, immutable")
-                            }
+                            Some(art) => serve_artifact(
+                                art,
+                                &headers,
+                                "public, max-age=31536000, immutable",
+                                &asset_hooks,
+                                false,
+                            ),
                             None => StatusCode::NOT_FOUND.into_response(),
                         }
                     }
@@ -976,16 +1277,20 @@ pub async fn compile_runtime(
                 &encoded_map,
                 &mime,
             )?);
+            let pub_hooks = hooks.clone();
             router = router.route(
                 &pub_asset.url,
                 get(move |headers: HeaderMap| {
                     let art = Arc::clone(&art);
-                    async move { serve_artifact(&art, &headers, "public, max-age=3600") }
+                    let pub_hooks = pub_hooks.clone();
+                    async move {
+                        serve_artifact(&art, &headers, "public, max-age=3600", &pub_hooks, true)
+                    }
                 }),
             );
         }
     } else {
-        // Dev proxy to Vite at /_bifrost/dev/{*path} (HTTP + WebSocket HMR upgrades)
+        // Dev proxy to Vite at /_bifrost/dev/ and /_bifrost/dev/{*path} (HTTP + WS HMR)
         let vite_port: u16 = std::env::var("BIFROST_VITE_PORT")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -1028,7 +1333,7 @@ pub async fn compile_runtime(
                     && let Some(q) = req.uri().query()
                     && q.contains(&format!("wait={build_id}"))
                 {
-                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    tokio::time::sleep(Duration::from_secs(30)).await;
                 }
                 Response::builder()
                     .status(StatusCode::OK)
@@ -1049,14 +1354,29 @@ pub async fn compile_runtime(
         router,
         renderer,
         markdown_matcher,
-        _runtime_dir: runtime_dir,
     })
+}
+
+/// Middleware that redirects non-root trailing slashes (`/about/` -> `/about`, 308)
+/// matching Go's App Router `redirectTrailingSlash`.
+pub async fn redirect_trailing_slash(req: Request, next: axum::middleware::Next) -> Response {
+    let path = req.uri().path();
+    if path.len() >= 2 && path.ends_with('/') {
+        let trimmed = path.trim_end_matches('/');
+        let target = match req.uri().query() {
+            Some(q) => format!("{trimmed}?{q}"),
+            None => trimmed.to_string(),
+        };
+        return axum::response::Redirect::permanent(&target).into_response();
+    }
+    next.run(req).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::markdown::pattern_matches;
+    use include_dir::{DirEntry, File};
 
     #[test]
     fn pattern_matching_for_markdown_suffix() {
@@ -1072,5 +1392,32 @@ mod tests {
         let input = b"<html><body><h1>Hello Bifrost Rust</h1></body></html>";
         let gz = gzip_bytes(input).unwrap();
         assert_eq!(&gz[..2], &[0x1f, 0x8b]);
+    }
+
+    #[test]
+    fn verify_manifest_hashes_rejects_corrupt_artifact() {
+        const FILE: File<'static> = File::new("dist/app.js", b"console.log('tampered')");
+        static ENTRIES: &[DirEntry<'static>] = &[DirEntry::File(FILE)];
+        static DIR: Dir<'static> = Dir::new("", ENTRIES);
+
+        let manifest = Manifest {
+            schema: SCHEMA,
+            spec_hash: "abc".into(),
+            build_id: "def".into(),
+            runtime: None,
+            runtime_kind: String::new(),
+            asset_base: String::new(),
+            views: vec![],
+            routes: vec![],
+            client_files: vec![FileRef {
+                path: "dist/app.js".into(),
+                hash: "0000000000000000000000000000000000000000000000000000000000000000".into(),
+                size: 23,
+            }],
+            public: vec![],
+            encoded: vec![],
+        };
+        let err = verify_manifest_hashes(&DIR, &manifest).unwrap_err();
+        assert!(err.to_string().contains("corrupt artifact"));
     }
 }

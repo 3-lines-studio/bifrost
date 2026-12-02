@@ -32,7 +32,8 @@ func TestPrepareRustAppRouterGeneratesEntryAndValidatesConflicts(t *testing.T) {
 	mustWrite("app/not-found.svelte", `<main>404</main>`)
 	mustWrite("app/error.svelte", `<main>500</main>`)
 	mustWrite("app/page.svelte", `<main>home</main>`)
-	mustWrite("app/page.rs", "pub async fn load(_req: axum::extract::Request) -> Result<bifrost::PageData<serde_json::Value>, bifrost::LoaderError> { todo!() }\npub const CACHE: &str = \"public, s-maxage=30\";\n")
+	mustWrite("app/page.rs", "#[derive(serde::Serialize, bifrost::TS)]\n#[ts(crate = \"bifrost::ts_rs\")]\npub struct HomeProps { pub name: String }\npub async fn load(_req: axum::extract::Request) -> Result<bifrost::PageData<HomeProps>, bifrost::LoaderError> { todo!() }\npub const CACHE: &str = \"public, s-maxage=30\";\n")
+	mustWrite("app/server.rs", "pub fn configure(r: axum::Router) -> axum::Router { r }\n")
 	mustWrite("app/about/page.svelte", `<main>about</main>`)
 	mustWrite("app/about/page.rs", "pub const MODE: &str = \"static\";\n")
 	mustWrite("app/api/items/route.rs", "pub async fn get() {}\npub async fn post() {}\n")
@@ -59,6 +60,9 @@ func TestPrepareRustAppRouterGeneratesEntryAndValidatesConflicts(t *testing.T) {
 		`.render_concurrency(2)`,
 		`.render_queue(32)`,
 		`.with_cache("public, s-maxage=30")`,
+		`.with_props_type::<__bifrost_page_`,
+		`__bifrost_server::configure(router)`,
+		`bifrost::redirect_trailing_slash`,
 		`bifrost::app_router::enrich_static_pages`,
 		`bifrost::app_router::not_found_page`,
 		`.route("/api/items", axum::routing::MethodRouter::new().get(`,

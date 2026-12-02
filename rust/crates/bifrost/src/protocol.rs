@@ -7,6 +7,7 @@ pub const SCHEMA: u32 = 5;
 pub const DEFAULT_MAX_PROPS_BYTES: usize = 2 << 20;
 pub const DEFAULT_MAX_HEAD_BYTES: usize = 64 << 10;
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 16 << 20;
+pub const DEFAULT_MAX_MARKDOWN_BYTES: usize = 4 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,6 +94,8 @@ pub struct Manifest {
     pub spec_hash: String,
     pub build_id: String,
     pub runtime: Option<FileRef>,
+    #[serde(default)]
+    pub runtime_kind: String,
     #[serde(default)]
     pub asset_base: String,
     pub views: Vec<BuiltView>,

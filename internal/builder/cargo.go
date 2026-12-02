@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 )
@@ -67,7 +68,46 @@ type cargoMessage struct {
 // CargoBuildBinary compiles the Rust binary crate at crateDir using Cargo and
 // returns the path to the built executable.
 func CargoBuildBinary(ctx context.Context, crateDir string, release bool) (string, error) {
-	args := []string{"build", "--message-format=json"}
+	return CargoBuildBinaryForTarget(ctx, crateDir, release, "", "")
+}
+
+func rustTargetTriple(targetOS, targetArch string) (string, error) {
+	if targetOS == "" || targetArch == "" {
+		return "", nil
+	}
+	switch targetOS + "/" + targetArch {
+	case "linux/amd64":
+		return "x86_64-unknown-linux-gnu", nil
+	case "linux/arm64":
+		return "aarch64-unknown-linux-gnu", nil
+	case "darwin/amd64":
+		return "x86_64-apple-darwin", nil
+	case "darwin/arm64":
+		return "aarch64-apple-darwin", nil
+	default:
+		return "", fmt.Errorf("bifrost: unsupported Rust cross-compile target %s/%s", targetOS, targetArch)
+	}
+}
+
+// CargoBuildBinaryForTarget compiles the Rust binary crate at crateDir for an
+// optional targetOS/targetArch (e.g. linux/arm64). When cross-compiling, it
+// uses cargo-zigbuild when available and falls back to `cargo build --target`.
+func CargoBuildBinaryForTarget(ctx context.Context, crateDir string, release bool, targetOS, targetArch string) (string, error) {
+	subcmd := "build"
+	var args []string
+	triple, err := rustTargetTriple(targetOS, targetArch)
+	if err != nil {
+		return "", err
+	}
+	if triple != "" && (targetOS != runtime.GOOS || targetArch != runtime.GOARCH) {
+		if _, err := exec.LookPath("cargo-zigbuild"); err == nil {
+			subcmd = "zigbuild"
+		}
+		args = append(args, subcmd, "--target", triple)
+	} else {
+		args = append(args, subcmd)
+	}
+	args = append(args, "--message-format=json")
 	if release {
 		args = append(args, "--release")
 	}

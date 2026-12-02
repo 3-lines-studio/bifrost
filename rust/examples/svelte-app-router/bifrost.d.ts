@@ -17,7 +17,7 @@ declare module "virtual:bifrost/routes" {
   export interface BifrostPageProps {
     "/about": Record<string, unknown>;
     "/posts/{slug}": Record<string, unknown>;
-    "/{$}": Record<string, unknown>;
+    "/{$}": { name: string, count: bigint, };
     "/{path...}": Record<string, unknown>;
   }
 

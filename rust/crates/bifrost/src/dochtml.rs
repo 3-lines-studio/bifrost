@@ -92,6 +92,14 @@ pub struct Shell {
 
 impl Shell {
     pub fn new(assets: &AssetSet, asset_base: &str) -> Result<Self, Error> {
+        Self::new_for_framework(assets, asset_base, "svelte")
+    }
+
+    pub fn new_for_framework(
+        assets: &AssetSet,
+        asset_base: &str,
+        framework: &str,
+    ) -> Result<Self, Error> {
         if assets.entry.path.is_empty() {
             return Err(Error::new("missing client entry"));
         }
@@ -108,6 +116,11 @@ impl Shell {
         }
         let entry_url = asset_url(&assets.entry.path, asset_base);
         if entry_url.starts_with(DEV_PREFIX) {
+            if framework == "react" {
+                after.push_str(r#"<script type="module">import RefreshRuntime from ""#);
+                after.push_str(DEV_PREFIX);
+                after.push_str(r#"@react-refresh";RefreshRuntime.injectIntoGlobalHook(window);window.$RefreshReg$=()=>{};window.$RefreshSig$=()=>type=>type;window.__vite_plugin_react_preamble_installed__=true;</script>"#);
+            }
             after.push_str(r#"<script type="module" src=""#);
             push_escaped(&mut after, &format!("{DEV_PREFIX}@vite/client"));
             after.push_str(r#""></script>"#);
@@ -135,6 +148,75 @@ impl Shell {
     pub fn with_navigation(mut self, build_id: impl Into<String>) -> Self {
         self.navigation_build = Some(build_id.into());
         self
+    }
+
+    pub fn render_preamble(&self, head: &[u8], doc: &DocumentAttributes) -> Bytes {
+        let open_owned;
+        let open = if (doc.lang.is_empty() || doc.lang == "en")
+            && doc.class.is_empty()
+            && doc.dir.is_empty()
+        {
+            DEFAULT_OPEN
+        } else {
+            open_owned = open_tag(doc);
+            open_owned.as_str()
+        };
+
+        let after_owned;
+        let after = if !doc.nonce.is_empty() && self.after_head.contains("<script") {
+            let mut esc = String::with_capacity(doc.nonce.len());
+            push_escaped(&mut esc, &doc.nonce);
+            after_owned = self
+                .after_head
+                .replace("<script", &format!(r#"<script nonce="{esc}""#));
+            after_owned.as_str()
+        } else {
+            self.after_head.as_str()
+        };
+
+        let mut buf = BytesMut::with_capacity(open.len() + head.len() + after.len() + 160);
+        buf.put_slice(open.as_bytes());
+        if let Some(ref build_id) = self.navigation_build {
+            let mut esc_build = String::with_capacity(build_id.len());
+            push_escaped(&mut esc_build, build_id);
+            let mut esc_class = String::with_capacity(doc.class.len());
+            push_escaped(&mut esc_class, &doc.class);
+            buf.put_slice(b"<meta name=\"bifrost-build\" content=\"");
+            buf.put_slice(esc_build.as_bytes());
+            buf.put_slice(b"\" data-document-class=\"");
+            buf.put_slice(esc_class.as_bytes());
+            buf.put_slice(b"\"><meta name=\"bifrost-head-start\">");
+        }
+        buf.put_slice(head);
+        if self.navigation_build.is_some() {
+            buf.put_slice(b"<meta name=\"bifrost-head-end\">");
+        }
+        buf.put_slice(after.as_bytes());
+        buf.freeze()
+    }
+
+    pub fn render_suffix(&self, safe_props: &[u8], doc: &DocumentAttributes) -> Bytes {
+        let mut buf = BytesMut::with_capacity(
+            self.suffix_before.len() + safe_props.len() + self.suffix_after.len() + 64,
+        );
+        if doc.nonce.is_empty() {
+            buf.put_slice(self.suffix_before.as_bytes());
+            buf.put_slice(safe_props);
+            buf.put_slice(self.suffix_after.as_bytes());
+        } else {
+            let mut esc = String::with_capacity(doc.nonce.len());
+            push_escaped(&mut esc, &doc.nonce);
+            buf.put_slice(b"</div><script nonce=\"");
+            buf.put_slice(esc.as_bytes());
+            buf.put_slice(b"\" id=\"__BIFROST_PROPS__\" type=\"application/json\">");
+            buf.put_slice(safe_props);
+            buf.put_slice(b"</script><script nonce=\"");
+            buf.put_slice(esc.as_bytes());
+            buf.put_slice(b"\" type=\"module\" src=\"");
+            buf.put_slice(self.entry_url.as_bytes());
+            buf.put_slice(b"\"></script></body></html>");
+        }
+        buf.freeze()
     }
 
     pub fn render_buffered(

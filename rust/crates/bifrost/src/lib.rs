@@ -1,41 +1,46 @@
 //! Bifrost for Rust — serve Vite-built Svelte, React, and SolidJS pages from
 //! an ordinary Axum application with Bun SSR, static prerendering, typegen,
-//! Markdown resolution, and single-binary asset embedding.
+//! Markdown resolution, observability hooks, systemd socket activation, and
+//! single-binary asset embedding.
 
 pub mod app_router;
 pub mod dochtml;
 pub mod error;
+pub mod hooks;
 pub mod markdown;
 pub mod phase;
 pub mod protocol;
 pub mod renderer;
 pub mod runtime;
+pub mod serve;
 pub mod typegen;
 
 pub use dochtml::Document;
 pub use error::{Error, LoaderError};
+pub use hooks::{
+    AssetHeaderHook, ErrorHandler, Hooks, LoadEvent, LoadHook, RenderEvent, RenderHook,
+};
 pub use include_dir::Dir;
 pub use phase::building;
 pub use protocol::RuntimeLimits as Limits;
 pub use renderer::{BunIpcRenderer, RenderError, RenderOutput, RenderRequest, Renderer};
+pub use runtime::redirect_trailing_slash;
+pub use serve::serve;
 pub use ts_rs;
 pub use ts_rs::TS;
 
+use axum::Router;
 use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::Response;
-use axum::{Router, ServiceExt};
 use markdown::ResolveMarkdown;
 use protocol::{GeneratedPage, RouteSpec, make_build_spec};
 use runtime::{BoxLoader, LoadedPage, RouteDecl, RouteKind, Runtime};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::convert::Infallible;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use tower::Service;
 
 /// Data returned from a Server route loader.
 pub struct PageData<T: Serialize> {
@@ -126,6 +131,7 @@ pub struct Builder {
     render_concurrency: usize,
     render_queue: usize,
     limits: Limits,
+    hooks: Hooks,
     custom_renderer: Option<Arc<dyn Renderer>>,
 }
 
@@ -145,6 +151,7 @@ impl Builder {
             render_concurrency: 2,
             render_queue: 64,
             limits: Limits::default(),
+            hooks: Hooks::default(),
             custom_renderer: None,
         }
     }
@@ -183,6 +190,42 @@ impl Builder {
     /// Overrides the default props/head/frame byte limits.
     pub fn limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Registers an observability hook invoked after each Server route loader completes.
+    pub fn on_load<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(&LoadEvent) + Send + Sync + 'static,
+    {
+        self.hooks.load_hooks.push(Arc::new(hook));
+        self
+    }
+
+    /// Registers an observability hook invoked after each SSR renderer call completes.
+    pub fn on_render<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(&RenderEvent) + Send + Sync + 'static,
+    {
+        self.hooks.render_hooks.push(Arc::new(hook));
+        self
+    }
+
+    /// Registers a hook that can add or modify headers on built and public assets.
+    pub fn asset_headers<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(&mut HeaderMap, bool) + Send + Sync + 'static,
+    {
+        self.hooks.asset_headers = Some(Arc::new(hook));
+        self
+    }
+
+    /// Registers a custom error response handler for SSR failures.
+    pub fn on_error<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(&str, &str) -> axum::response::Response + Send + Sync + 'static,
+    {
+        self.hooks.error_handler = Some(Arc::new(handler));
         self
     }
 
@@ -358,8 +401,7 @@ impl Builder {
         self
     }
 
-    /// Attaches a TypeScript props type (`T: TS`) to the most recently added route
-    /// (useful for `static_pages` routes so Svelte receives typed props too).
+    /// Attaches a TypeScript props type (`T: TS`) to the most recently added route.
     pub fn with_props_type<T: TS>(mut self) -> Self {
         if let Some(last) = self.routes.last_mut() {
             last.props_ts = Some(T::inline());
@@ -476,6 +518,7 @@ impl Builder {
             self.render_concurrency,
             self.render_queue,
             self.limits,
+            self.hooks,
             self.custom_renderer,
         )
         .await?;
@@ -560,42 +603,5 @@ impl Bifrost {
                 .markdown_matcher,
         );
         ResolveMarkdown::new(service, matcher)
-    }
-}
-
-/// Serves an `axum::Router` or [`ResolveMarkdown`] service on `BIFROST_ADDR`
-/// (defaults to `127.0.0.1:8080`) with graceful SIGINT/SIGTERM shutdown.
-pub async fn serve<S>(service: S) -> Result<(), Error>
-where
-    S: Service<Request, Response = Response, Error = Infallible> + Clone + Send + 'static,
-    S::Future: Send + 'static,
-{
-    let addr = std::env::var("BIFROST_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    eprintln!("bifrost listening on http://{addr}");
-    axum::serve(listener, service.into_make_service())
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
-    Ok(())
-}
-
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
     }
 }

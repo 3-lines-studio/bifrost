@@ -140,4 +140,17 @@ func TestRunInitScaffoldsRustSvelteProject(t *testing.T) {
 			t.Fatalf("classic src/main.rs missing %q", expected)
 		}
 	}
+
+	// React and Solid Rust App Router scaffolds
+	for _, fw := range []string{"react", "solid"} {
+		fwDir := filepath.Join(t.TempDir(), "rust-"+fw)
+		if err := runInit([]string{"--no-install", "--lang", "rust", "--framework", fw, fwDir}); err != nil {
+			t.Fatalf("init --lang rust --framework %s failed: %v", fw, err)
+		}
+		for _, name := range []string{"Cargo.toml", "src/main.rs", "app/layout.tsx", "app/page.tsx", "app/page.rs"} {
+			if _, err := os.Stat(filepath.Join(fwDir, filepath.FromSlash(name))); err != nil {
+				t.Fatalf("rust %s scaffold missing %s: %v", fw, name, err)
+			}
+		}
+	}
 }

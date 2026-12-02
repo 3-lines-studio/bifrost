@@ -47,8 +47,8 @@ func runInit(args []string) error {
 	if lang == "go" && *classic && framework.Name() != "react" {
 		return fmt.Errorf("bifrost: --classic supports only the react view layer")
 	}
-	if lang == "rust" && framework.Name() != "svelte" {
-		return fmt.Errorf("bifrost: --lang rust currently scaffolds only the svelte view layer")
+	if lang == "rust" && *classic && framework.Name() != "svelte" {
+		return fmt.Errorf("bifrost: --lang rust --classic supports only the svelte view layer")
 	}
 	directory, err := filepath.Abs(rest[0])
 	if err != nil {
@@ -60,7 +60,7 @@ func runInit(args []string) error {
 		if *classic {
 			files = rustSvelteClassicScaffold(module)
 		} else {
-			files = rustSvelteAppRouterScaffold(module)
+			files = rustAppRouterScaffold(module, framework)
 		}
 	} else {
 		files = map[string]string{
@@ -127,6 +127,38 @@ func rustCrateName(raw string) string {
 		return "bifrost-app"
 	}
 	return clean
+}
+
+func rustAppRouterScaffold(crateName string, framework view.Framework) map[string]string {
+	files := rustSvelteAppRouterScaffold(crateName)
+	switch framework.Name() {
+	case "react":
+		delete(files, "svelte.config.js")
+		delete(files, "app/layout.svelte")
+		delete(files, "app/page.svelte")
+		delete(files, "app/about/page.svelte")
+		delete(files, "app/not-found.svelte")
+		reactFiles := reactAppRouterScaffold(crateName)
+		files["package.json"] = reactFiles["package.json"]
+		files["vite.config.ts"] = reactFiles["vite.config.ts"]
+		files["app/layout.tsx"] = reactFiles["app/layout.tsx"]
+		files["app/page.tsx"] = reactFiles["app/page.tsx"]
+		files["app/about/page.tsx"] = "export const metadata = { title: \"About\" };\nexport default function About() {\n  return <main className=\"space-y-2\"><h1 className=\"text-2xl font-bold\">About</h1><p>Statically prerendered at build time.</p></main>;\n}\n"
+		files["app/not-found.tsx"] = "export default function NotFound() {\n  return <main className=\"space-y-2\"><h1 className=\"text-2xl font-bold\">Not Found</h1></main>;\n}\n"
+	case "solid":
+		delete(files, "svelte.config.js")
+		delete(files, "app/layout.svelte")
+		delete(files, "app/page.svelte")
+		delete(files, "app/about/page.svelte")
+		delete(files, "app/not-found.svelte")
+		files["package.json"] = solidScaffoldPackage
+		files["vite.config.ts"] = solidScaffoldVite
+		files["app/layout.tsx"] = solidScaffoldLayout
+		files["app/page.tsx"] = solidScaffoldPage
+		files["app/about/page.tsx"] = "export const metadata = { title: \"About\" };\nexport default function About() {\n  return <main class=\"space-y-2\"><h1 class=\"text-2xl font-bold\">About</h1><p>Statically prerendered at build time.</p></main>;\n}\n"
+		files["app/not-found.tsx"] = "export default function NotFound() {\n  return <main class=\"space-y-2\"><h1 class=\"text-2xl font-bold\">Not Found</h1></main>;\n}\n"
+	}
+	return files
 }
 
 func rustSvelteAppRouterScaffold(crateName string) map[string]string {
