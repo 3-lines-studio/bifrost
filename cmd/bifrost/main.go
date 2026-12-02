@@ -129,8 +129,13 @@ func runBuild(args []string) error {
 	}
 	var projectRoot, routeRoot string
 	var isAppRouter bool
+	var isRustApp bool
 	if cargoDir, ok := builder.IsCargoProject(*dir, packagePath); ok {
 		projectRoot = cargoDir
+		if rRoot, ok := isRustAppRouter(cargoDir); ok {
+			routeRoot = rRoot
+			isRustApp = true
+		}
 	} else {
 		projectRoot, routeRoot, isAppRouter, err = appRouterRoots(*dir, packagePath)
 		if err != nil {
@@ -140,7 +145,24 @@ func runBuild(args []string) error {
 	useFramework(projectRoot)
 	ctx := context.Background()
 	binaryPath := ""
-	if isAppRouter {
+	if isRustApp {
+		prepared, err := prepareRustAppRouter(projectRoot, routeRoot, *renderConcurrency, *renderQueue)
+		if err != nil {
+			return err
+		}
+		app = &prepared
+		buildExe := *exportDir == "" || *ociOutput != ""
+		if err := buildRustAppRouter(ctx, prepared, options, buildExe); err != nil {
+			return err
+		}
+		if *ociOutput != "" {
+			built, err := builder.CargoBuildBinary(ctx, projectRoot, true)
+			if err != nil {
+				return err
+			}
+			binaryPath = built
+		}
+	} else if isAppRouter {
 		prepared, err := prepareAppRouter(ctx, projectRoot, routeRoot, *renderConcurrency, *renderQueue)
 		if err != nil {
 			return err

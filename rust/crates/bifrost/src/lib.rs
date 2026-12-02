@@ -2,6 +2,7 @@
 //! an ordinary Axum application with Bun SSR, static prerendering, typegen,
 //! Markdown resolution, and single-binary asset embedding.
 
+pub mod app_router;
 pub mod dochtml;
 pub mod error;
 pub mod markdown;
@@ -242,6 +243,28 @@ impl Builder {
             },
             generator: None,
             props_ts: Some(T::inline()),
+        });
+        self
+    }
+
+    /// Registers a Server-rendered (SSR) route using a pre-boxed [`runtime::BoxLoader`]
+    /// (used by generated App Router entrypoints).
+    pub fn server_raw(
+        mut self,
+        pattern: impl Into<String>,
+        view: impl Into<String>,
+        loader: BoxLoader,
+    ) -> Self {
+        self.routes.push(PendingRoute {
+            pattern: pattern.into(),
+            view: view.into(),
+            kind: RouteKind::Server {
+                loader: Some(loader),
+                cache_control: None,
+                navigation: false,
+            },
+            generator: None,
+            props_ts: None,
         });
         self
     }
@@ -488,6 +511,7 @@ where
                 document,
                 status: page.status,
                 headers: page.headers,
+                error_fallbacks: 0,
             })
         })
     })

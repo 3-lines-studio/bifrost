@@ -108,22 +108,36 @@ func TestTreeStampIgnoresBuildOutput(t *testing.T) {
 }
 
 func TestRunInitScaffoldsRustSvelteProject(t *testing.T) {
+	// Default Rust scaffold uses App Router (app/)
 	target := filepath.Join(t.TempDir(), "rust-web")
 	if err := runInit([]string{"--no-install", "--lang", "rust", target}); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"Cargo.toml", "build.rs", "src/main.rs", "package.json", "vite.config.ts", "svelte.config.js", "pages/home.svelte", "pages/about.svelte", "pages/app.svelte", ".bifrost/embed.placeholder"} {
+	for _, name := range []string{"Cargo.toml", "build.rs", "src/main.rs", "package.json", "vite.config.ts", "svelte.config.js", "app/layout.svelte", "app/page.svelte", "app/page.rs", "app/about/page.svelte", "app/about/page.rs", "app/not-found.svelte", "app/api/health/route.rs"} {
 		if _, err := os.Stat(filepath.Join(target, filepath.FromSlash(name))); err != nil {
-			t.Fatalf("rust scaffold missing %s: %v", name, err)
+			t.Fatalf("rust app router scaffold missing %s: %v", name, err)
 		}
 	}
 	mainRS, err := os.ReadFile(filepath.Join(target, "src", "main.rs"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !strings.Contains(string(mainRS), `include!("../.bifrost/app/app_router.rs")`) {
+		t.Fatalf("src/main.rs unexpected:\n%s", mainRS)
+	}
+
+	// Classic Rust scaffold (--classic --lang rust)
+	classic := filepath.Join(t.TempDir(), "rust-classic")
+	if err := runInit([]string{"--no-install", "--classic", "--lang", "rust", classic}); err != nil {
+		t.Fatal(err)
+	}
+	classicMain, err := os.ReadFile(filepath.Join(classic, "src", "main.rs"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, expected := range []string{"Bifrost::builder()", ".server_typed(", "bifrost::building()", "bifrost::serve("} {
-		if !strings.Contains(string(mainRS), expected) {
-			t.Fatalf("src/main.rs missing %q", expected)
+		if !strings.Contains(string(classicMain), expected) {
+			t.Fatalf("classic src/main.rs missing %q", expected)
 		}
 	}
 }

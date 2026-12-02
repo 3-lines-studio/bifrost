@@ -1,0 +1,302 @@
+//! Runtime helpers used by generated Rust App Router entrypoints (`.bifrost/app/app_router.rs`).
+
+use crate::dochtml::Document;
+use crate::error::{Error, LoaderError};
+use crate::protocol::DocumentAttributes;
+use crate::runtime::LoadedPage;
+use crate::{PageData, StaticPage};
+use axum::http::{HeaderMap, StatusCode};
+use serde::Serialize;
+use std::collections::HashMap;
+
+/// Parses a URL query string into the App Router `searchParams` JSON shape
+/// (`Record<string, string | string[]>`).
+pub fn parse_search_params(raw_query: Option<&str>) -> HashMap<String, serde_json::Value> {
+    let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
+    let Some(query) = raw_query else {
+        return HashMap::new();
+    };
+    if query.is_empty() {
+        return HashMap::new();
+    }
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode(k);
+        let val = percent_decode(v);
+        grouped.entry(key).or_default().push(val);
+    }
+    grouped
+        .into_iter()
+        .map(|(k, mut vals)| {
+            let v = if vals.len() == 1 {
+                serde_json::Value::String(vals.pop().unwrap())
+            } else {
+                serde_json::Value::Array(vals.into_iter().map(serde_json::Value::String).collect())
+            };
+            (k, v)
+        })
+        .collect()
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((h << 4) | l);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Splits a catch-all path parameter into segments (matching Go's `requestSegments`).
+pub fn request_segments(value: &str) -> serde_json::Value {
+    let trimmed = value.trim_matches('/');
+    if trimmed.is_empty() {
+        return serde_json::Value::Array(Vec::new());
+    }
+    serde_json::Value::Array(
+        trimmed
+            .split('/')
+            .map(|s| serde_json::Value::String(s.to_string()))
+            .collect(),
+    )
+}
+
+/// Single-pass JSON splicing that appends `params`, `searchParams`, and `pathname`
+/// onto an already-serialized JSON object without intermediate map deserialization.
+pub fn enrich_props_json(
+    base_json: &[u8],
+    params: &[(&str, serde_json::Value)],
+    raw_query: Option<&str>,
+    pathname: &str,
+) -> Result<Vec<u8>, Error> {
+    let base = if base_json.is_empty() {
+        b"{}".as_slice()
+    } else {
+        base_json
+    };
+    if base.len() < 2 || base[0] != b'{' || base[base.len() - 1] != b'}' {
+        return Err(Error::new("page props must be a JSON object"));
+    }
+
+    let params_json = if params.is_empty() {
+        b"{}".to_vec()
+    } else {
+        let mut map = serde_json::Map::with_capacity(params.len());
+        for (k, v) in params {
+            map.insert((*k).to_string(), v.clone());
+        }
+        serde_json::to_vec(&map)?
+    };
+
+    let search_json = match raw_query {
+        Some(q) if !q.is_empty() => serde_json::to_vec(&parse_search_params(Some(q)))?,
+        _ => b"{}".to_vec(),
+    };
+    let path_json = serde_json::to_vec(pathname)?;
+
+    let mut out =
+        Vec::with_capacity(base.len() + params_json.len() + search_json.len() + path_json.len() + 48);
+    if base.len() == 2 {
+        out.push(b'{');
+    } else {
+        out.extend_from_slice(&base[..base.len() - 1]);
+        out.push(b',');
+    }
+    out.extend_from_slice(br#""params":"#);
+    out.extend_from_slice(&params_json);
+    out.extend_from_slice(br#","searchParams":"#);
+    out.extend_from_slice(&search_json);
+    out.extend_from_slice(br#","pathname":"#);
+    out.extend_from_slice(&path_json);
+    out.push(b'}');
+    Ok(out)
+}
+
+/// Enriches App Router page loader results with `params`, `searchParams`, `pathname`,
+/// and maps `404` / loader errors to `not-found.svelte` / `error.svelte` boundaries.
+pub fn request_page<T: Serialize>(
+    pathname: &str,
+    raw_query: Option<&str>,
+    params: &[(&str, serde_json::Value)],
+    result: Result<PageData<T>, LoaderError>,
+    has_not_found: bool,
+    error_fallbacks: usize,
+) -> Result<LoadedPage, LoaderError> {
+    match result {
+        Ok(page) => {
+            let base = serde_json::to_vec(&page.props)
+                .map_err(|e| LoaderError::internal(format!("encode page props: {e}")))?;
+            let props_json = enrich_props_json(&base, params, raw_query, pathname)
+                .map_err(|e| LoaderError::internal(e.to_string()))?;
+            let document = page
+                .document
+                .normalize()
+                .map_err(|e| LoaderError::internal(e.to_string()))?;
+            Ok(LoadedPage {
+                props_json,
+                document,
+                status: page.status,
+                headers: page.headers,
+                error_fallbacks,
+            })
+        }
+        Err(err @ LoaderError::Redirect { .. }) => Err(err),
+        Err(LoaderError::Status { status, message }) => {
+            if status == StatusCode::NOT_FOUND && has_not_found {
+                let props_json =
+                    enrich_props_json(br#"{"__bifrostNotFound":true}"#, params, raw_query, pathname)
+                        .map_err(|e| LoaderError::internal(e.to_string()))?;
+                return Ok(LoadedPage {
+                    props_json,
+                    document: Document::default().normalize().unwrap_or_default(),
+                    status,
+                    headers: HeaderMap::new(),
+                    error_fallbacks,
+                });
+            }
+            if error_fallbacks > 0 {
+                let is_dev = std::env::var("BIFROST_DEV_DIR")
+                    .map(|v| !v.is_empty())
+                    .unwrap_or(false);
+                let shown = if is_dev {
+                    message
+                } else {
+                    status
+                        .canonical_reason()
+                        .unwrap_or("Internal Server Error")
+                        .to_string()
+                };
+                let payload = serde_json::json!({
+                    "__bifrostError": shown,
+                    "__bifrostErrorLevel": error_fallbacks - 1,
+                });
+                let base = serde_json::to_vec(&payload)
+                    .map_err(|e| LoaderError::internal(e.to_string()))?;
+                let props_json = enrich_props_json(&base, params, raw_query, pathname)
+                    .map_err(|e| LoaderError::internal(e.to_string()))?;
+                return Ok(LoadedPage {
+                    props_json,
+                    document: Document::default().normalize().unwrap_or_default(),
+                    status,
+                    headers: HeaderMap::new(),
+                    error_fallbacks,
+                });
+            }
+            Err(LoaderError::Status { status, message })
+        }
+    }
+}
+
+/// Builds a `LoadedPage` for a Server route without a custom `load` function.
+pub fn empty_request_page(
+    pathname: &str,
+    raw_query: Option<&str>,
+    params: &[(&str, serde_json::Value)],
+    error_fallbacks: usize,
+) -> Result<LoadedPage, LoaderError> {
+    let props_json = enrich_props_json(b"{}", params, raw_query, pathname)
+        .map_err(|e| LoaderError::internal(e.to_string()))?;
+    Ok(LoadedPage {
+        props_json,
+        document: DocumentAttributes {
+            lang: "en".into(),
+            ..Default::default()
+        },
+        status: StatusCode::OK,
+        headers: HeaderMap::new(),
+        error_fallbacks,
+    })
+}
+
+/// Builds a 404 `LoadedPage` for root `not-found.svelte` catch-all routes.
+pub fn not_found_page(pathname: &str) -> Result<LoadedPage, LoaderError> {
+    let props_json = enrich_props_json(b"{}", &[], None, pathname)
+        .map_err(|e| LoaderError::internal(e.to_string()))?;
+    Ok(LoadedPage {
+        props_json,
+        document: DocumentAttributes {
+            lang: "en".into(),
+            ..Default::default()
+        },
+        status: StatusCode::NOT_FOUND,
+        headers: HeaderMap::new(),
+        error_fallbacks: 0,
+    })
+}
+
+/// Ensures generated App Router static pages include `params`, `searchParams`,
+/// and `pathname` so nested layouts and navigation hooks work consistently.
+pub fn enrich_static_pages(pages: Vec<StaticPage>) -> Result<Vec<StaticPage>, Error> {
+    let mut out = Vec::with_capacity(pages.len());
+    for mut page in pages {
+        let mut map: serde_json::Map<String, serde_json::Value> = if page.props_json.is_empty() {
+            serde_json::Map::new()
+        } else {
+            serde_json::from_slice(&page.props_json)?
+        };
+        map.entry("params".to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        map.entry("searchParams".to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        map.insert(
+            "pathname".to_string(),
+            serde_json::Value::String(page.path.clone()),
+        );
+        page.props_json = serde_json::to_vec(&map)?;
+        out.push(page);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enrich_props_json_splices_single_pass() {
+        let out = enrich_props_json(
+            br#"{"name":"Berti"}"#,
+            &[("slug", serde_json::Value::String("hello".into()))],
+            Some("a=1&b=two&b=three"),
+            "/posts/hello",
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["name"], "Berti");
+        assert_eq!(parsed["params"]["slug"], "hello");
+        assert_eq!(parsed["searchParams"]["a"], "1");
+        assert_eq!(parsed["searchParams"]["b"][0], "two");
+        assert_eq!(parsed["pathname"], "/posts/hello");
+    }
+}

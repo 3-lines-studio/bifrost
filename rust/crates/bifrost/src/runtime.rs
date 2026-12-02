@@ -34,6 +34,7 @@ pub struct LoadedPage {
     pub document: DocumentAttributes,
     pub status: StatusCode,
     pub headers: HeaderMap,
+    pub error_fallbacks: usize,
 }
 
 pub type BoxLoader = Arc<
@@ -260,6 +261,7 @@ async fn handle_server_route(
             },
             status: StatusCode::OK,
             headers: HeaderMap::new(),
+            error_fallbacks: 0,
         },
     };
 
@@ -353,7 +355,59 @@ async fn handle_server_route(
         Err(RenderError::Overloaded) => {
             (StatusCode::SERVICE_UNAVAILABLE, "renderer busy").into_response()
         }
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        Err(err) => {
+            if loaded.error_fallbacks > 0 {
+                let is_dev = std::env::var("BIFROST_DEV_DIR")
+                    .map(|v| !v.is_empty())
+                    .unwrap_or(false);
+                let message = if is_dev {
+                    err.to_string()
+                } else {
+                    "Internal Server Error".to_string()
+                };
+                for level in (0..loaded.error_fallbacks).rev() {
+                    let mut map: serde_json::Map<String, serde_json::Value> =
+                        serde_json::from_slice(&safe_json).unwrap_or_default();
+                    map.remove("__bifrostNotFound");
+                    map.insert(
+                        "__bifrostError".into(),
+                        serde_json::Value::String(message.clone()),
+                    );
+                    map.insert(
+                        "__bifrostErrorLevel".into(),
+                        serde_json::Value::Number((level as u64).into()),
+                    );
+                    let Ok(err_raw) = serde_json::to_vec(&map) else {
+                        break;
+                    };
+                    let err_safe = escape_script_json(&err_raw);
+                    let fallback_req = RenderRequest {
+                        entry: &state.entry,
+                        props_json: &err_safe,
+                        head_only: false,
+                    };
+                    if let Ok(RenderOutput::Buffered { head, body }) =
+                        state.renderer.render(fallback_req).await
+                    {
+                        let html = state.shell.render_buffered(
+                            &head,
+                            &body,
+                            &err_safe,
+                            &loaded.document,
+                        );
+                        return build_encoded_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "text/html; charset=utf-8",
+                            state.cache_control.as_str(),
+                            &HeaderMap::new(),
+                            html,
+                            want_gzip,
+                        );
+                    }
+                }
+            }
+            (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response()
+        }
     }
 }
 
@@ -600,7 +654,7 @@ impl Drop for Runtime {
 }
 
 fn axum_pattern(pattern: &str) -> String {
-    if pattern == "/{$}" {
+    let base = if pattern == "/{$}" {
         "/".to_string()
     } else if let Some(stripped) = pattern.strip_suffix("/{$}") {
         if stripped.is_empty() {
@@ -610,7 +664,14 @@ fn axum_pattern(pattern: &str) -> String {
         }
     } else {
         pattern.to_string()
+    };
+    // Convert Go ServeMux wildcard `{name...}` to Axum 0.8 `{*name}`
+    if let Some(open) = base.find('{') {
+        if let Some(rest) = base[open + 1..].strip_suffix("...}") {
+            return format!("{}{{*{rest}}}", &base[..open]);
+        }
     }
+    base
 }
 
 fn extract_dir(dir: &Dir<'_>, dst: &Path) -> Result<(), Error> {

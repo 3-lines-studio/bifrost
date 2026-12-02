@@ -47,12 +47,17 @@ func runDev(args []string) error {
 	cargoDir, isCargo := builder.IsCargoProject(*dir, packagePath)
 	var projectRoot, routeRoot string
 	var isAppRouter bool
+	var isRustApp bool
 	var err error
 	if isCargo {
 		projectRoot = cargoDir
 		*dir = cargoDir
 		buildDir = cargoDir
 		packagePath = "."
+		if rRoot, ok := isRustAppRouter(cargoDir); ok {
+			routeRoot = rRoot
+			isRustApp = true
+		}
 	} else {
 		projectRoot, routeRoot, isAppRouter, err = appRouterRoots(*dir, packagePath)
 		if err != nil {
@@ -60,7 +65,16 @@ func runDev(args []string) error {
 		}
 	}
 	useFramework(projectRoot)
-	if isAppRouter && *prepareOnly {
+	if isRustApp && *prepareOnly {
+		app, err := prepareRustAppRouter(projectRoot, routeRoot, 0, 0)
+		if err != nil {
+			return err
+		}
+		router = &app
+		packagePath = app.Package
+		*dir = app.ProjectRoot
+		buildDir = app.WorkDir
+	} else if isAppRouter && *prepareOnly {
 		app, err := prepareAppRouter(context.Background(), projectRoot, routeRoot, 0, 0)
 		if err != nil {
 			return err
@@ -214,7 +228,17 @@ func runDev(args []string) error {
 	}
 
 	buildAndStart := func() error {
-		if isAppRouter {
+		if isRustApp {
+			useFramework(projectRoot)
+			app, err := prepareRustAppRouter(projectRoot, routeRoot, 0, 0)
+			if err != nil {
+				return err
+			}
+			router = &app
+			packagePath = app.Package
+			*dir = app.ProjectRoot
+			buildDir = app.WorkDir
+		} else if isAppRouter {
 			useFramework(projectRoot)
 			app, err := prepareAppRouter(ctx, projectRoot, routeRoot, 0, 0)
 			if err != nil {
@@ -279,7 +303,15 @@ func runDev(args []string) error {
 	}
 	watchStamp := func() (string, error) {
 		if isCargo {
-			return rustTreeStamp(*dir)
+			stamp, err := rustTreeStamp(*dir)
+			if err != nil || !isRustApp {
+				return stamp, err
+			}
+			routeStamp, err := appRouterViewStamp(routeRoot)
+			if err != nil {
+				return "", err
+			}
+			return stamp + "|" + routeStamp, nil
 		}
 		stamp, err := goTreeStamp(*dir)
 		if err != nil || !isAppRouter {

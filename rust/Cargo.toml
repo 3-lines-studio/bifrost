@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/bifrost",
     "examples/svelte-basic",
+    "examples/svelte-app-router",
 ]
 
 [workspace.package]
