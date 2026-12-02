@@ -1,0 +1,461 @@
+//! Bifrost for Rust — serve Vite-built Svelte, React, and SolidJS pages from
+//! an ordinary Axum application with Bun SSR, static prerendering, and single-binary
+//! asset embedding.
+
+pub mod dochtml;
+pub mod error;
+pub mod phase;
+pub mod protocol;
+pub mod renderer;
+pub mod runtime;
+
+pub use dochtml::Document;
+pub use error::{Error, LoaderError};
+pub use include_dir::Dir;
+pub use phase::building;
+pub use protocol::RuntimeLimits as Limits;
+pub use renderer::{BunIpcRenderer, RenderError, RenderOutput, RenderRequest, Renderer};
+
+use axum::extract::Request;
+use axum::http::{HeaderMap, StatusCode};
+use axum::Router;
+use protocol::{make_build_spec, GeneratedPage, RouteSpec};
+use runtime::{BoxLoader, LoadedPage, RouteDecl, RouteKind, Runtime};
+use serde::Serialize;
+use std::collections::HashSet;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+
+/// Data returned from a Server route loader.
+pub struct PageData<T: Serialize> {
+    pub props: T,
+    pub document: Document,
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+}
+
+impl<T: Serialize> PageData<T> {
+    pub fn new(props: T) -> Self {
+        Self {
+            props,
+            document: Document::default(),
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+        }
+    }
+
+    pub fn document(mut self, document: Document) -> Self {
+        self.document = document;
+        self
+    }
+
+    pub fn status(mut self, status: StatusCode) -> Self {
+        self.status = status;
+        self
+    }
+
+    pub fn headers(mut self, headers: HeaderMap) -> Self {
+        self.headers = headers;
+        self
+    }
+}
+
+/// Static page specification emitted during `bifrost build` (`generate` phase).
+pub struct StaticPage {
+    pub path: String,
+    pub props_json: Vec<u8>,
+    pub document: Document,
+}
+
+impl StaticPage {
+    pub fn new(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            props_json: b"{}".to_vec(),
+            document: Document::default(),
+        }
+    }
+
+    pub fn with_props<T: Serialize>(path: impl Into<String>, props: &T) -> Result<Self, Error> {
+        let props_json = serde_json::to_vec(props)?;
+        if props_json.first() != Some(&b'{') {
+            return Err(Error::new("page props must be a JSON object"));
+        }
+        Ok(Self {
+            path: path.into(),
+            props_json,
+            document: Document::default(),
+        })
+    }
+
+    pub fn document(mut self, document: Document) -> Self {
+        self.document = document;
+        self
+    }
+}
+
+type BoxGenerator = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<Vec<StaticPage>, Error>> + Send>> + Send + Sync,
+>;
+
+struct PendingRoute {
+    pattern: String,
+    view: String,
+    kind: RouteKind,
+    generator: Option<BoxGenerator>,
+}
+
+/// Builder for a [`Bifrost`] application.
+pub struct Builder {
+    framework: String,
+    source_root: Option<PathBuf>,
+    assets: Option<&'static Dir<'static>>,
+    routes: Vec<PendingRoute>,
+    render_concurrency: usize,
+    render_queue: usize,
+    limits: Limits,
+    custom_renderer: Option<Arc<dyn Renderer>>,
+}
+
+impl Default for Builder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Builder {
+    pub fn new() -> Self {
+        Self {
+            framework: "svelte".to_string(),
+            source_root: None,
+            assets: None,
+            routes: Vec::new(),
+            render_concurrency: 2,
+            render_queue: 64,
+            limits: Limits::default(),
+            custom_renderer: None,
+        }
+    }
+
+    /// Selects the frontend view framework (`"svelte"`, `"react"`, or `"solid"`).
+    /// Defaults to `"svelte"`.
+    pub fn framework(mut self, framework: impl Into<String>) -> Self {
+        self.framework = framework.into();
+        self
+    }
+
+    /// Sets the directory against which view paths resolve (defaults to current working dir).
+    pub fn source_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.source_root = Some(root.into());
+        self
+    }
+
+    /// Supplies the embedded `.bifrost` asset directory produced by `bifrost build`.
+    pub fn assets(mut self, assets: &'static Dir<'static>) -> Self {
+        self.assets = Some(assets);
+        self
+    }
+
+    /// Number of isolated production Bun renderer workers (defaults to 2).
+    pub fn render_concurrency(mut self, count: usize) -> Self {
+        self.render_concurrency = count.max(1);
+        self
+    }
+
+    /// Maximum queued SSR requests waiting on worker capacity (defaults to 64).
+    pub fn render_queue(mut self, queue: usize) -> Self {
+        self.render_queue = queue;
+        self
+    }
+
+    /// Overrides the default props/head/frame byte limits.
+    pub fn limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Plugs in a custom [`Renderer`] implementation (for testing or alternative JS engines).
+    pub fn renderer(mut self, renderer: Arc<dyn Renderer>) -> Self {
+        self.custom_renderer = Some(renderer);
+        self
+    }
+
+    /// Registers a Server-rendered (SSR) route with an async loader.
+    pub fn server<F, Fut, T>(
+        mut self,
+        pattern: impl Into<String>,
+        view: impl Into<String>,
+        loader: F,
+    ) -> Self
+    where
+        F: Fn(Request) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<PageData<T>, LoaderError>> + Send + 'static,
+        T: Serialize + Send + 'static,
+    {
+        let boxed: BoxLoader = Arc::new(move |req| {
+            let fut = loader(req);
+            Box::pin(async move {
+                let page = fut.await?;
+                let props_json = serde_json::to_vec(&page.props)
+                    .map_err(|e| LoaderError::internal(format!("encode page props: {e}")))?;
+                if props_json.first() != Some(&b'{') {
+                    return Err(LoaderError::internal("page props must be a JSON object"));
+                }
+                let document = page
+                    .document
+                    .normalize()
+                    .map_err(|e| LoaderError::internal(e.to_string()))?;
+                Ok(LoadedPage {
+                    props_json,
+                    document,
+                    status: page.status,
+                    headers: page.headers,
+                })
+            })
+        });
+        self.routes.push(PendingRoute {
+            pattern: pattern.into(),
+            view: view.into(),
+            kind: RouteKind::Server {
+                loader: Some(boxed),
+                cache_control: None,
+            },
+            generator: None,
+        });
+        self
+    }
+
+    /// Registers a Server-rendered (SSR) route without a loader (renders with `{}`).
+    pub fn server_page(mut self, pattern: impl Into<String>, view: impl Into<String>) -> Self {
+        self.routes.push(PendingRoute {
+            pattern: pattern.into(),
+            view: view.into(),
+            kind: RouteKind::Server {
+                loader: None,
+                cache_control: None,
+            },
+            generator: None,
+        });
+        self
+    }
+
+    /// Registers a Static prerendered route at its exact path.
+    pub fn static_page(mut self, pattern: impl Into<String>, view: impl Into<String>) -> Self {
+        self.routes.push(PendingRoute {
+            pattern: pattern.into(),
+            view: view.into(),
+            kind: RouteKind::Static,
+            generator: None,
+        });
+        self
+    }
+
+    /// Registers a Static prerendered route with an async page generator.
+    pub fn static_pages<F, Fut>(
+        mut self,
+        pattern: impl Into<String>,
+        view: impl Into<String>,
+        generator: F,
+    ) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<StaticPage>, Error>> + Send + 'static,
+    {
+        let boxed: BoxGenerator = Arc::new(move || Box::pin(generator()));
+        self.routes.push(PendingRoute {
+            pattern: pattern.into(),
+            view: view.into(),
+            kind: RouteKind::Static,
+            generator: Some(boxed),
+        });
+        self
+    }
+
+    /// Registers a Client-only (SPA mount) route.
+    pub fn client(mut self, pattern: impl Into<String>, view: impl Into<String>) -> Self {
+        self.routes.push(PendingRoute {
+            pattern: pattern.into(),
+            view: view.into(),
+            kind: RouteKind::Client,
+            generator: None,
+        });
+        self
+    }
+
+    /// Validates declarations, handles `BIFROST_PHASE=describe|generate` if active,
+    /// and compiles the production or development runtime.
+    pub async fn build(self) -> Result<Bifrost, Error> {
+        let source_root = match self.source_root {
+            Some(p) => std::fs::canonicalize(&p).unwrap_or(p),
+            None => std::env::current_dir()?,
+        };
+        let source_root_str = source_root.to_string_lossy().into_owned();
+
+        let mut seen = HashSet::with_capacity(self.routes.len());
+        let mut spec_routes = Vec::with_capacity(self.routes.len());
+
+        for r in &self.routes {
+            if !r.pattern.starts_with('/') {
+                return Err(Error::new(format!(
+                    "route pattern {:?} must start with /",
+                    r.pattern
+                )));
+            }
+            if !seen.insert(r.pattern.clone()) {
+                return Err(Error::new(format!("duplicate route pattern {:?}", r.pattern)));
+            }
+            let kind = match r.kind {
+                RouteKind::Server { .. } => "server",
+                RouteKind::Static => "static",
+                RouteKind::Client => "client",
+            };
+            spec_routes.push(RouteSpec {
+                pattern: r.pattern.clone(),
+                view: r.view.clone(),
+                kind: kind.to_string(),
+                navigation: false,
+            });
+        }
+
+        let (spec, spec_hash) = make_build_spec(&self.framework, spec_routes)?;
+
+        if let Some(active) = phase::active_phase() {
+            match active.as_str() {
+                "describe" => {
+                    phase::write_describe(spec, spec_hash, source_root_str, self.limits)?;
+                    return Ok(Bifrost { runtime: None });
+                }
+                "generate" => {
+                    let mut pages = Vec::new();
+                    for r in &self.routes {
+                        if !matches!(r.kind, RouteKind::Static) {
+                            continue;
+                        }
+                        let raw_pages = match &r.generator {
+                            Some(generator) => generator().await?,
+                            None => vec![StaticPage::new(exact_pattern_path(&r.pattern))],
+                        };
+                        for page in raw_pages {
+                            let doc = page.document.normalize()?;
+                            let raw_str = String::from_utf8(page.props_json)
+                                .map_err(|e| Error::new(e.to_string()))?;
+                            let raw_val = serde_json::value::RawValue::from_string(raw_str)?;
+                            pages.push(GeneratedPage {
+                                pattern: r.pattern.clone(),
+                                path: page.path,
+                                props: raw_val,
+                                document: doc,
+                            });
+                        }
+                    }
+                    pages.sort_by(|a, b| {
+                        a.pattern
+                            .cmp(&b.pattern)
+                            .then_with(|| a.path.cmp(&b.path))
+                    });
+                    phase::write_generate(spec_hash, self.limits, pages)?;
+                    return Ok(Bifrost { runtime: None });
+                }
+                other => {
+                    return Err(Error::new(format!("unknown build phase {other:?}")));
+                }
+            }
+        }
+
+        let assets = self
+            .assets
+            .ok_or_else(|| Error::new("Builder::assets is required outside build phases"))?;
+
+        let decls = self
+            .routes
+            .into_iter()
+            .map(|r| RouteDecl {
+                pattern: r.pattern,
+                view: r.view,
+                kind: r.kind,
+            })
+            .collect();
+
+        let runtime = runtime::compile_runtime(
+            assets,
+            &self.framework,
+            &spec_hash,
+            decls,
+            self.render_concurrency,
+            self.render_queue,
+            self.limits,
+            self.custom_renderer,
+        )
+        .await?;
+
+        Ok(Bifrost {
+            runtime: Some(runtime),
+        })
+    }
+}
+
+fn exact_pattern_path(pattern: &str) -> String {
+    if pattern == "/{$}" {
+        "/".to_string()
+    } else if let Some(prefix) = pattern.strip_suffix("{$}") {
+        prefix.to_string()
+    } else {
+        pattern.to_string()
+    }
+}
+
+/// Compiled Bifrost application ready to mount onto an `axum::Router`.
+pub struct Bifrost {
+    runtime: Option<Runtime>,
+}
+
+impl Bifrost {
+    pub fn builder() -> Builder {
+        Builder::new()
+    }
+
+    /// Returns the `axum::Router` serving all Bifrost pages, assets, and health endpoints.
+    /// Merge this into your own `axum::Router` alongside API handlers and `tower` middleware.
+    pub fn router(&self) -> Router {
+        self.runtime
+            .as_ref()
+            .expect("bifrost: cannot call router() during build phase; check bifrost::building() first")
+            .router
+            .clone()
+    }
+}
+
+/// Serves `router` on `BIFROST_ADDR` (defaults to `127.0.0.1:8080`) with graceful
+/// SIGINT/SIGTERM shutdown.
+pub async fn serve(router: Router) -> Result<(), Error> {
+    let addr = std::env::var("BIFROST_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    eprintln!("bifrost listening on http://{addr}");
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}

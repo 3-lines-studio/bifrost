@@ -127,9 +127,15 @@ func runBuild(args []string) error {
 		},
 		Version: bifrost.Version,
 	}
-	projectRoot, routeRoot, isAppRouter, err := appRouterRoots(*dir, packagePath)
-	if err != nil {
-		return err
+	var projectRoot, routeRoot string
+	var isAppRouter bool
+	if cargoDir, ok := builder.IsCargoProject(*dir, packagePath); ok {
+		projectRoot = cargoDir
+	} else {
+		projectRoot, routeRoot, isAppRouter, err = appRouterRoots(*dir, packagePath)
+		if err != nil {
+			return err
+		}
 	}
 	useFramework(projectRoot)
 	ctx := context.Background()
@@ -182,6 +188,17 @@ func runBuild(args []string) error {
 }
 
 func compileBinary(ctx context.Context, dir, pkg, outputPath, targetOS, targetArch string) error {
+	if cargoDir, ok := builder.IsCargoProject(dir, pkg); ok {
+		built, err := builder.CargoBuildBinary(ctx, cargoDir, true)
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(built)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(outputPath, data, 0o755)
+	}
 	command := exec.CommandContext(ctx, "go", "build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w", "-o", outputPath, pkg)
 	command.Dir = dir
 	command.Stdout = os.Stdout

@@ -24,9 +24,16 @@ func runRoutes(args []string) error {
 	}
 	ctx := context.Background()
 	options := builder.Options{Package: packagePath, Dir: *dir, ViteConfig: *viteConfig}
-	projectRoot, routeRoot, isAppRouter, err := appRouterRoots(*dir, packagePath)
-	if err != nil {
-		return err
+	var projectRoot, routeRoot string
+	var isAppRouter bool
+	var err error
+	if cargoDir, ok := builder.IsCargoProject(*dir, packagePath); ok {
+		projectRoot = cargoDir
+	} else {
+		projectRoot, routeRoot, isAppRouter, err = appRouterRoots(*dir, packagePath)
+		if err != nil {
+			return err
+		}
 	}
 	useFramework(projectRoot)
 	var app *appRouter

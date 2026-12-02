@@ -129,6 +129,24 @@ type viewPlan struct {
 }
 
 func Describe(ctx context.Context, options Options) (protocol.DescribeResult, error) {
+	if crateDir, ok := IsCargoProject(options.Dir, options.Package); ok {
+		output := options.Output
+		if output == "" {
+			output = filepath.Join(crateDir, ".bifrost")
+		} else if !filepath.IsAbs(output) {
+			output = filepath.Join(crateDir, output)
+		}
+		if err := ensureCargoEmbedPlaceholder(output); err != nil {
+			return protocol.DescribeResult{}, err
+		}
+		binary, err := CargoBuildBinary(ctx, crateDir, false)
+		if err != nil {
+			return protocol.DescribeResult{}, err
+		}
+		var result protocol.DescribeResult
+		err = runBinaryPhase(ctx, binary, crateDir, "describe", &result)
+		return result, err
+	}
 	if _, _, err := prepareApp(ctx, options); err != nil {
 		return protocol.DescribeResult{}, err
 	}
@@ -162,39 +180,87 @@ func prepareApp(ctx context.Context, options Options) (packageInfo, string, erro
 }
 
 func Build(ctx context.Context, options Options) error {
-	info, output, err := prepareApp(ctx, options)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = ensureGeneratedEmbed(info.Dir, info.Name, output, true) }()
+	var output string
+	var describe protocol.DescribeResult
+	var generated protocol.GenerateResult
 
-	describe, err := runDescribe(ctx, options.Dir, options.Package)
-	if err != nil {
-		return err
-	}
-	if options.OnDescribe != nil {
-		options.OnDescribe(describe)
-	}
-	generated := protocol.GenerateResult{SpecHash: describe.SpecHash, Limits: describe.Limits}
-	if options.ExternalDevelopment {
-		if !options.Development {
-			return errors.New("external development requires development mode")
+	if crateDir, ok := IsCargoProject(options.Dir, options.Package); ok {
+		output = options.Output
+		if output == "" {
+			output = filepath.Join(crateDir, ".bifrost")
+		} else if !filepath.IsAbs(output) {
+			output = filepath.Join(crateDir, output)
 		}
-		for _, route := range describe.Spec.Routes {
-			if route.Kind != "client" {
-				return fmt.Errorf("external Vite development requires Client routes; route %q is %s", route.Pattern, route.Kind)
-			}
+		if err := ensureCargoEmbedPlaceholder(output); err != nil {
+			return err
 		}
-	} else {
-		generated, err = runGenerate(ctx, options.Dir, options.Package)
+		binary, err := CargoBuildBinary(ctx, crateDir, false)
 		if err != nil {
 			return err
 		}
-		if generated.SpecHash != describe.SpecHash {
-			return fmt.Errorf("bifrost: app declarations changed between describe and generate phases: %s != %s", describe.SpecHash, generated.SpecHash)
+		if err := runBinaryPhase(ctx, binary, crateDir, "describe", &describe); err != nil {
+			return err
 		}
-		if generated.Limits != describe.Limits {
-			return errors.New("bifrost: app limits changed between describe and generate phases")
+		if options.OnDescribe != nil {
+			options.OnDescribe(describe)
+		}
+		generated = protocol.GenerateResult{SpecHash: describe.SpecHash, Limits: describe.Limits}
+		if options.ExternalDevelopment {
+			if !options.Development {
+				return errors.New("external development requires development mode")
+			}
+			for _, route := range describe.Spec.Routes {
+				if route.Kind != "client" {
+					return fmt.Errorf("external Vite development requires Client routes; route %q is %s", route.Pattern, route.Kind)
+				}
+			}
+		} else {
+			if err := runBinaryPhase(ctx, binary, crateDir, "generate", &generated); err != nil {
+				return err
+			}
+			if generated.SpecHash != describe.SpecHash {
+				return fmt.Errorf("bifrost: app declarations changed between describe and generate phases: %s != %s", describe.SpecHash, generated.SpecHash)
+			}
+			if generated.Limits != describe.Limits {
+				return errors.New("bifrost: app limits changed between describe and generate phases")
+			}
+		}
+	} else {
+		info, out, err := prepareApp(ctx, options)
+		if err != nil {
+			return err
+		}
+		output = out
+		defer func() { _ = ensureGeneratedEmbed(info.Dir, info.Name, output, true) }()
+
+		describe, err = runDescribe(ctx, options.Dir, options.Package)
+		if err != nil {
+			return err
+		}
+		if options.OnDescribe != nil {
+			options.OnDescribe(describe)
+		}
+		generated = protocol.GenerateResult{SpecHash: describe.SpecHash, Limits: describe.Limits}
+		if options.ExternalDevelopment {
+			if !options.Development {
+				return errors.New("external development requires development mode")
+			}
+			for _, route := range describe.Spec.Routes {
+				if route.Kind != "client" {
+					return fmt.Errorf("external Vite development requires Client routes; route %q is %s", route.Pattern, route.Kind)
+				}
+			}
+		} else {
+			generated, err = runGenerate(ctx, options.Dir, options.Package)
+			if err != nil {
+				return err
+			}
+			if generated.SpecHash != describe.SpecHash {
+				return fmt.Errorf("bifrost: app declarations changed between describe and generate phases: %s != %s", describe.SpecHash, generated.SpecHash)
+			}
+			if generated.Limits != describe.Limits {
+				return errors.New("bifrost: app limits changed between describe and generate phases")
+			}
 		}
 	}
 

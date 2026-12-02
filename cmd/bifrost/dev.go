@@ -44,9 +44,20 @@ func runDev(args []string) error {
 	}
 	var router *appRouter
 	buildDir := *dir
-	projectRoot, routeRoot, isAppRouter, err := appRouterRoots(*dir, packagePath)
-	if err != nil {
-		return err
+	cargoDir, isCargo := builder.IsCargoProject(*dir, packagePath)
+	var projectRoot, routeRoot string
+	var isAppRouter bool
+	var err error
+	if isCargo {
+		projectRoot = cargoDir
+		*dir = cargoDir
+		buildDir = cargoDir
+		packagePath = "."
+	} else {
+		projectRoot, routeRoot, isAppRouter, err = appRouterRoots(*dir, packagePath)
+		if err != nil {
+			return err
+		}
 	}
 	useFramework(projectRoot)
 	if isAppRouter && *prepareOnly {
@@ -239,12 +250,20 @@ func runDev(args []string) error {
 		}
 		stopProcess(child)
 		childBinary := filepath.Join(socketDir, "app")
-		build := exec.Command("go", "build", "-o", childBinary, packagePath)
-		build.Dir = buildDir
-		build.Stdout = os.Stdout
-		build.Stderr = os.Stderr
-		if err := build.Run(); err != nil {
-			return fmt.Errorf("bifrost: build dev app: %w", err)
+		if isCargo {
+			built, err := builder.CargoBuildBinary(ctx, cargoDir, false)
+			if err != nil {
+				return fmt.Errorf("bifrost: build dev app: %w", err)
+			}
+			childBinary = built
+		} else {
+			build := exec.Command("go", "build", "-o", childBinary, packagePath)
+			build.Dir = buildDir
+			build.Stdout = os.Stdout
+			build.Stderr = os.Stderr
+			if err := build.Run(); err != nil {
+				return fmt.Errorf("bifrost: build dev app: %w", err)
+			}
 		}
 		child = exec.Command(childBinary)
 		child.Dir = buildDir
@@ -259,6 +278,9 @@ func runDev(args []string) error {
 		return err
 	}
 	watchStamp := func() (string, error) {
+		if isCargo {
+			return rustTreeStamp(*dir)
+		}
 		stamp, err := goTreeStamp(*dir)
 		if err != nil || !isAppRouter {
 			return stamp, err
@@ -442,6 +464,43 @@ func goTreeStamp(root string) (string, error) {
 		}
 		name := entry.Name()
 		if filepath.Ext(name) != ".go" && name != "go.mod" && name != "go.sum" && name != "package.json" && name != "bun.lock" {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if modified := info.ModTime().UnixNano(); modified > latest {
+			latest = modified
+		}
+		count++
+		return nil
+	})
+	return fmt.Sprintf("%d:%d", latest, count), err
+}
+
+func rustTreeStamp(root string) (string, error) {
+	absolute, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	var latest int64
+	var count int64
+	err = filepath.WalkDir(absolute, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			switch entry.Name() {
+			case ".git", ".bifrost", "node_modules", "target":
+				if path != absolute {
+					return filepath.SkipDir
+				}
+			}
+			return nil
+		}
+		name := entry.Name()
+		if filepath.Ext(name) != ".rs" && name != "Cargo.toml" && name != "Cargo.lock" && name != "package.json" && name != "bun.lock" {
 			return nil
 		}
 		info, err := entry.Info()

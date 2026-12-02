@@ -5,4 +5,5 @@ node_modules/
 /example/wails/wails
 /example/wails/frontend/bindings/
 /example/wails/frontend/node_modules/
+/rust/target/
 *.tmp
