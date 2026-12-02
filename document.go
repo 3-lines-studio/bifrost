@@ -31,12 +31,18 @@ func normalizeRawProps(props json.RawMessage) (json.RawMessage, error) {
 		return emptyProps, nil
 	}
 	var compact bytes.Buffer
+	compact.Grow(len(props))
 	if err := json.Compact(&compact, props); err != nil {
 		return nil, err
 	}
-	data := bytes.ReplaceAll(compact.Bytes(), []byte("<"), []byte(`\u003c`))
-	data = bytes.ReplaceAll(data, []byte("\u2028"), []byte(`\u2028`))
-	data = bytes.ReplaceAll(data, []byte("\u2029"), []byte(`\u2029`))
+	data := compact.Bytes()
+	if bytes.IndexByte(data, '<') >= 0 {
+		data = bytes.ReplaceAll(data, []byte("<"), []byte(`\u003c`))
+	}
+	if bytes.IndexByte(data, 0xe2) >= 0 {
+		data = bytes.ReplaceAll(data, []byte("\u2028"), []byte(`\u2028`))
+		data = bytes.ReplaceAll(data, []byte("\u2029"), []byte(`\u2029`))
+	}
 	return requirePropsObject(data)
 }
 

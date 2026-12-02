@@ -693,34 +693,75 @@ func (r *productionRenderer) Render(ctx context.Context, request renderRequest, 
 	if wait <= 0 {
 		wait = renderQueueWait
 	}
-	started := time.Now()
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
+	var started time.Time
+	observeQueue := len(r.queueHooks) > 0
+	if observeQueue {
+		started = time.Now()
+	}
+	if err := ctx.Err(); err != nil {
+		if observeQueue {
+			r.observeQueue(ctx, QueueEvent{Pattern: request.Pattern, Wait: time.Since(started), Err: err})
+		}
+		return err
+	}
+	var timer *time.Timer
+	ensureTimer := func() *time.Timer {
+		if timer == nil {
+			timer = time.NewTimer(wait)
+		}
+		return timer
+	}
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	busy := func() error {
-		r.observeQueue(ctx, QueueEvent{Pattern: request.Pattern, Wait: time.Since(started), Err: ErrRendererBusy})
+		if observeQueue {
+			r.observeQueue(ctx, QueueEvent{Pattern: request.Pattern, Wait: time.Since(started), Err: ErrRendererBusy})
+		}
 		return ErrRendererBusy
 	}
 	select {
 	case r.admission <- struct{}{}:
 		defer func() { <-r.admission }()
-	case <-timer.C:
-		return busy()
-	case <-ctx.Done():
-		err := ctx.Err()
-		r.observeQueue(ctx, QueueEvent{Pattern: request.Pattern, Wait: time.Since(started), Err: err})
-		return err
+	default:
+		select {
+		case r.admission <- struct{}{}:
+			defer func() { <-r.admission }()
+		case <-ensureTimer().C:
+			return busy()
+		case <-ctx.Done():
+			err := ctx.Err()
+			if observeQueue {
+				r.observeQueue(ctx, QueueEvent{Pattern: request.Pattern, Wait: time.Since(started), Err: err})
+			}
+			return err
+		}
 	}
 	var worker *rendererWorker
 	select {
 	case worker = <-r.idle:
 		defer func() { r.idle <- worker }()
-		r.observeQueue(ctx, QueueEvent{Pattern: request.Pattern, Wait: time.Since(started)})
-	case <-timer.C:
-		return busy()
-	case <-ctx.Done():
-		err := ctx.Err()
-		r.observeQueue(ctx, QueueEvent{Pattern: request.Pattern, Wait: time.Since(started), Err: err})
-		return err
+		if observeQueue {
+			r.observeQueue(ctx, QueueEvent{Pattern: request.Pattern, Wait: time.Since(started)})
+		}
+	default:
+		select {
+		case worker = <-r.idle:
+			defer func() { r.idle <- worker }()
+			if observeQueue {
+				r.observeQueue(ctx, QueueEvent{Pattern: request.Pattern, Wait: time.Since(started)})
+			}
+		case <-ensureTimer().C:
+			return busy()
+		case <-ctx.Done():
+			err := ctx.Err()
+			if observeQueue {
+				r.observeQueue(ctx, QueueEvent{Pattern: request.Pattern, Wait: time.Since(started), Err: err})
+			}
+			return err
+		}
 	}
 
 	process := worker.current()

@@ -180,8 +180,11 @@ func compileRuntime(app *App, assets fs.FS, manifest *compiledManifest, render r
 				handler = &developmentStaticHandler{pages: pages, page: &serverPageHandler{pattern: pattern, entry: serverEntry, shell: shell, render: render, hooks: app.hooks, limits: app.limits, logger: app.logger}}
 			} else {
 				files := make(map[string]preparedArtifact, len(builtRoute.Documents))
+				budget := int64(maxPreloadedArtifactBytes)
 				for _, document := range builtRoute.Documents {
-					files[document.Path] = prepareArtifact(document.File, manifest.encodings[document.File.Path], "text/html; charset=utf-8")
+					artifact := prepareArtifact(document.File, manifest.encodings[document.File.Path], "text/html; charset=utf-8")
+					preloadArtifact(assets, &artifact, &budget)
+					files[document.Path] = artifact
 				}
 				handler = &staticPageHandler{assets: assets, files: files, headers: app.hooks.assetHeaders}
 			}
@@ -293,9 +296,11 @@ func (h *serverPageHandler) renderProps(w http.ResponseWriter, request *http.Req
 	if markdownRequested(request.Context()) {
 		sink = &markdownRenderSink{writer: w, limits: h.limits}
 	} else {
-		encoded := newDocumentWriter(w, request)
-		defer encoded.Close()
-		w = encoded
+		if request.Method != http.MethodHead && acceptsGzip(request.Header.Get("Accept-Encoding")) {
+			encoded := newDocumentWriter(w, request)
+			defer encoded.Close()
+			w = encoded
+		}
 		sink, headOnly = h.newSink(w, request, propsJSON, document, status, headers)
 	}
 	var started time.Time
@@ -479,11 +484,17 @@ func (s *httpRenderSink) finish() error {
 	return s.shell.WriteSuffixWithNonce(s.writer, s.props, s.document.Nonce)
 }
 
+const (
+	maxPreloadedVariantBytes  = 256 << 10
+	maxPreloadedArtifactBytes = 16 << 20
+)
+
 type artifactVariant struct {
 	path          string
 	etag          string
 	contentLength string
 	encoding      string
+	data          []byte
 }
 
 type preparedArtifact struct {
@@ -491,6 +502,31 @@ type preparedArtifact struct {
 	identity    artifactVariant
 	br          *artifactVariant
 	gzip        *artifactVariant
+}
+
+func preloadVariant(assets fs.FS, variant *artifactVariant, budget *int64) {
+	if assets == nil || variant == nil || *budget <= 0 {
+		return
+	}
+	size, err := strconv.ParseInt(variant.contentLength, 10, 64)
+	if err != nil || size <= 0 || size > maxPreloadedVariantBytes || size > *budget {
+		return
+	}
+	data, err := fs.ReadFile(assets, variant.path)
+	if err != nil || int64(len(data)) != size {
+		return
+	}
+	variant.data = data
+	*budget -= size
+}
+
+func preloadArtifact(assets fs.FS, artifact *preparedArtifact, budget *int64) {
+	if assets == nil || artifact == nil {
+		return
+	}
+	preloadVariant(assets, &artifact.identity, budget)
+	preloadVariant(assets, artifact.br, budget)
+	preloadVariant(assets, artifact.gzip, budget)
 }
 
 func prepareVariant(file protocol.FileRef, encoding string) artifactVariant {
@@ -615,9 +651,12 @@ func newPublicAssetHandler(assets fs.FS, file protocol.FileRef, headers AssetHea
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
+	artifact := prepareArtifact(file, nil, contentType)
+	budget := int64(maxPreloadedVariantBytes)
+	preloadArtifact(assets, &artifact, &budget)
 	return &publicAssetHandler{
 		assets:   assets,
-		artifact: prepareArtifact(file, nil, contentType),
+		artifact: artifact,
 		headers:  headers,
 	}
 }
@@ -634,12 +673,15 @@ type assetHandler struct {
 
 func newAssetHandler(assets fs.FS, files map[string]protocol.FileRef, encodings map[string]map[string]protocol.FileRef, headers AssetHeaderHook) *assetHandler {
 	prepared := make(map[string]preparedArtifact, len(files))
+	budget := int64(maxPreloadedArtifactBytes)
 	for key, file := range files {
 		contentType := mime.TypeByExtension(path.Ext(key))
 		if contentType == "" {
 			contentType = "application/octet-stream"
 		}
-		prepared[key] = prepareArtifact(file, encodings[file.Path], contentType)
+		artifact := prepareArtifact(file, encodings[file.Path], contentType)
+		preloadArtifact(assets, &artifact, &budget)
+		prepared[key] = artifact
 	}
 	return &assetHandler{assets: assets, files: prepared, headers: headers}
 }
@@ -674,6 +716,14 @@ func servePreparedArtifact(w http.ResponseWriter, request *http.Request, assets 
 	}
 	if etagMatches(request.Header.Get("If-None-Match"), variant.etag) {
 		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	if variant.data != nil {
+		header.Set("Content-Length", variant.contentLength)
+		w.WriteHeader(http.StatusOK)
+		if request.Method != http.MethodHead {
+			_, _ = w.Write(variant.data)
+		}
 		return
 	}
 	opened, err := assets.Open(variant.path)
