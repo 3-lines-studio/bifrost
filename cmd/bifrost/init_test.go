@@ -106,3 +106,24 @@ func TestTreeStampIgnoresBuildOutput(t *testing.T) {
 		t.Fatalf("build output changed tree stamp: %q != %q", first, second)
 	}
 }
+
+func TestRunInitScaffoldsRustSvelteProject(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "rust-web")
+	if err := runInit([]string{"--no-install", "--lang", "rust", target}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"Cargo.toml", "build.rs", "src/main.rs", "package.json", "vite.config.ts", "svelte.config.js", "pages/home.svelte", "pages/about.svelte", "pages/app.svelte", ".bifrost/embed.placeholder"} {
+		if _, err := os.Stat(filepath.Join(target, filepath.FromSlash(name))); err != nil {
+			t.Fatalf("rust scaffold missing %s: %v", name, err)
+		}
+	}
+	mainRS, err := os.ReadFile(filepath.Join(target, "src", "main.rs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{"Bifrost::builder()", ".server_typed(", "bifrost::building()", "bifrost::serve("} {
+		if !strings.Contains(string(mainRS), expected) {
+			t.Fatalf("src/main.rs missing %q", expected)
+		}
+	}
+}

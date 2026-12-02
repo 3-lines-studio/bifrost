@@ -1,20 +1,22 @@
 use axum::extract::{Path, Query, Request};
 use axum::routing::get;
 use axum::{Json, RequestExt, Router};
-use bifrost::{Bifrost, Document, LoaderError, PageData, StaticPage};
+use bifrost::{Bifrost, Document, LoaderError, PageData, StaticPage, TS};
 use include_dir::{include_dir, Dir};
 use serde::Serialize;
 use std::collections::HashMap;
 
 static ASSETS: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/.bifrost");
 
-#[derive(Serialize)]
+#[derive(Serialize, TS)]
+#[ts(crate = "bifrost::ts_rs")]
 struct HomeProps {
     name: String,
     items: Vec<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, TS)]
+#[ts(crate = "bifrost::ts_rs")]
 struct PostProps {
     slug: String,
     title: String,
@@ -73,10 +75,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = Bifrost::builder()
         .framework("svelte")
         .assets(&ASSETS)
-        .server("/{$}", "pages/home.svelte", load_home)
-        .server("/post/{slug}", "pages/post.svelte", load_post)
+        .server_typed("/{$}", "pages/home.svelte", load_home)
+        .with_navigation()
+        .server_typed("/post/{slug}", "pages/post.svelte", load_post)
+        .with_navigation()
         .static_page("/about", "pages/about.svelte")
         .static_pages("/blog/{slug}", "pages/post.svelte", generate_blog)
+        .with_props_type::<PostProps>()
         .client("/app", "pages/app.svelte")
         .build()
         .await?;
@@ -92,6 +97,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .merge(app.router());
 
-    bifrost::serve(router).await?;
+    bifrost::serve(app.resolve_markdown(router)).await?;
     Ok(())
 }

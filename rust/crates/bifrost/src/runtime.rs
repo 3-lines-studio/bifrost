@@ -1,25 +1,33 @@
 use crate::dochtml::{escape_script_json, Shell, ASSET_PREFIX, DEV_PREFIX};
 use crate::error::{Error, LoaderError};
+use crate::markdown::{accepts_markdown, html_to_markdown, MarkdownMatcher, MarkdownRequested};
 use crate::protocol::{DocumentAttributes, FileRef, Manifest, RuntimeLimits, SCHEMA};
-use crate::renderer::{BunIpcRenderer, RenderError, RenderOutput, RenderRequest, Renderer, ViteDevRenderer};
+use crate::renderer::{
+    BunIpcRenderer, RenderError, RenderOutput, RenderRequest, Renderer, ViteDevRenderer,
+};
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::Router;
 use bytes::Bytes;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use include_dir::Dir;
+use serde::Serialize;
 use std::collections::HashMap;
 use std::future::Future;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::net::TcpStream;
 
 const DEFAULT_CACHE_CONTROL: &str = "private, no-cache, no-store, max-age=0, must-revalidate";
+pub const NAVIGATION_MEDIA_TYPE: &str = "application/vnd.bifrost.navigation+json";
 
 pub struct LoadedPage {
     pub props_json: Vec<u8>,
@@ -39,6 +47,7 @@ pub enum RouteKind {
     Server {
         loader: Option<BoxLoader>,
         cache_control: Option<String>,
+        navigation: bool,
     },
     Static,
     Client,
@@ -130,6 +139,39 @@ impl PreparedArtifact {
     }
 }
 
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            s.split(',').any(|part| {
+                let mut iter = part.split(';').map(str::trim);
+                let Some(enc) = iter.next() else {
+                    return false;
+                };
+                if !enc.eq_ignore_ascii_case("gzip") {
+                    return false;
+                }
+                for param in iter {
+                    if let Some((k, v)) = param.split_once('=') {
+                        if k.trim().eq_ignore_ascii_case("q") {
+                            return v.trim().parse::<f64>().map(|q| q > 0.0).unwrap_or(false);
+                        }
+                    }
+                }
+                true
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn gzip_bytes(data: &[u8]) -> Option<Bytes> {
+    let mut encoder = GzEncoder::new(Vec::with_capacity(data.len() / 2), Compression::new(3));
+    encoder.write_all(data).ok()?;
+    let compressed = encoder.finish().ok()?;
+    Some(Bytes::from(compressed))
+}
+
 fn serve_artifact(
     artifact: &PreparedArtifact,
     req_headers: &HeaderMap,
@@ -168,6 +210,15 @@ fn serve_artifact(
     builder.body(Body::from(variant.data.clone())).unwrap()
 }
 
+#[derive(Serialize)]
+struct NavigationPage<'a> {
+    build: &'a str,
+    view: &'a str,
+    props: &'a serde_json::value::RawValue,
+    document: &'a DocumentAttributes,
+    head: &'a str,
+}
+
 struct ServerRouteState {
     renderer: Arc<dyn Renderer>,
     entry: String,
@@ -175,12 +226,27 @@ struct ServerRouteState {
     loader: Option<BoxLoader>,
     cache_control: String,
     limits: RuntimeLimits,
+    navigation_view: Option<String>,
+    navigation_build: Option<String>,
 }
 
 async fn handle_server_route(
     State(state): State<Arc<ServerRouteState>>,
     req: Request,
 ) -> Response {
+    let is_head = req.method() == Method::HEAD;
+    let want_gzip = !is_head && accepts_gzip(req.headers());
+    let accept_header = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let is_navigation = state.navigation_view.is_some()
+        && req.method() == Method::GET
+        && accept_header == NAVIGATION_MEDIA_TYPE;
+    let is_markdown =
+        req.extensions().get::<MarkdownRequested>().is_some() || accepts_markdown(accept_header);
+
     let loaded = match &state.loader {
         Some(loader) => match loader(req).await {
             Ok(page) => page,
@@ -205,36 +271,130 @@ async fn handle_server_route(
     let render_req = RenderRequest {
         entry: &state.entry,
         props_json: &safe_json,
-        head_only: false,
+        head_only: is_navigation,
     };
 
     match state.renderer.render(render_req).await {
         Ok(RenderOutput::Buffered { head, body }) => {
             if head.len() > state.limits.max_head_bytes {
-                return (StatusCode::INTERNAL_SERVER_ERROR, "renderer head exceeds limit")
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "renderer head exceeds limit",
+                )
                     .into_response();
             }
+
+            if is_markdown {
+                let html_str = String::from_utf8_lossy(&body);
+                let md = match html_to_markdown(&html_str) {
+                    Ok(m) => m,
+                    Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+                };
+                return Response::builder()
+                    .status(loaded.status)
+                    .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8")
+                    .header(header::CACHE_CONTROL, state.cache_control.as_str())
+                    .header(header::VARY, "Accept")
+                    .header(header::CONTENT_LENGTH, md.len())
+                    .body(Body::from(md))
+                    .unwrap();
+            }
+
+            if is_navigation {
+                let props_str = match std::str::from_utf8(&safe_json) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+                    }
+                };
+                let raw_props = match serde_json::value::RawValue::from_string(props_str.to_string())
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+                    }
+                };
+                let head_str = String::from_utf8_lossy(&head);
+                let payload = NavigationPage {
+                    build: state.navigation_build.as_deref().unwrap_or(""),
+                    view: state.navigation_view.as_deref().unwrap_or(""),
+                    props: &raw_props,
+                    document: &loaded.document,
+                    head: &head_str,
+                };
+                let json = match serde_json::to_vec(&payload) {
+                    Ok(j) => Bytes::from(j),
+                    Err(e) => {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+                    }
+                };
+                return build_encoded_response(
+                    loaded.status,
+                    NAVIGATION_MEDIA_TYPE,
+                    "no-store",
+                    &loaded.headers,
+                    json,
+                    want_gzip,
+                );
+            }
+
             let html = state
                 .shell
                 .render_buffered(&head, &body, &safe_json, &loaded.document);
-            let mut builder = Response::builder()
-                .status(loaded.status)
-                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-                .header(header::CACHE_CONTROL, state.cache_control.as_str())
-                .header(header::VARY, "Accept")
-                .header(header::CONTENT_LENGTH, html.len());
-            if let Some(headers_mut) = builder.headers_mut() {
-                for (name, value) in &loaded.headers {
-                    headers_mut.append(name, value.clone());
-                }
-            }
-            builder.body(Body::from(html)).unwrap()
+            build_encoded_response(
+                loaded.status,
+                "text/html; charset=utf-8",
+                state.cache_control.as_str(),
+                &loaded.headers,
+                html,
+                want_gzip,
+            )
         }
         Err(RenderError::Overloaded) => {
             (StatusCode::SERVICE_UNAVAILABLE, "renderer busy").into_response()
         }
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
+}
+
+fn build_encoded_response(
+    status: StatusCode,
+    content_type: &'static str,
+    cache_control: &str,
+    extra_headers: &HeaderMap,
+    payload: Bytes,
+    want_gzip: bool,
+) -> Response {
+    let (body, gzipped) = if want_gzip {
+        match gzip_bytes(&payload) {
+            Some(gz) => (gz, true),
+            None => (payload, false),
+        }
+    } else {
+        (payload, false)
+    };
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, cache_control)
+        .header(
+            header::VARY,
+            if gzipped {
+                "Accept, Accept-Encoding"
+            } else {
+                "Accept"
+            },
+        )
+        .header(header::CONTENT_LENGTH, body.len());
+    if gzipped {
+        builder = builder.header(header::CONTENT_ENCODING, "gzip");
+    }
+    if let Some(headers_mut) = builder.headers_mut() {
+        for (name, value) in extra_headers {
+            headers_mut.append(name, value.clone());
+        }
+    }
+    builder.body(Body::from(body)).unwrap()
 }
 
 struct DevStaticRouteState {
@@ -273,6 +433,14 @@ async fn handle_dev_static_route(
     }
 }
 
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("websocket"))
+        .unwrap_or(false)
+}
+
 async fn handle_dev_proxy(State(vite_port): State<u16>, req: Request) -> Response {
     let path_and_query = req
         .uri()
@@ -280,6 +448,11 @@ async fn handle_dev_proxy(State(vite_port): State<u16>, req: Request) -> Respons
         .map(|pq| pq.as_str())
         .unwrap_or(DEV_PREFIX)
         .to_string();
+
+    if is_websocket_upgrade(req.headers()) {
+        return handle_dev_ws_proxy(vite_port, path_and_query, req).await;
+    }
+
     let method = req.method().clone();
     let headers = req.headers().clone();
     let body_bytes = match req.into_body().collect().await {
@@ -338,9 +511,83 @@ async fn handle_dev_proxy(State(vite_port): State<u16>, req: Request) -> Respons
     out.body(Body::from(resp_bytes)).unwrap()
 }
 
+/// Proxies WebSocket upgrade requests (used by Vite HMR) bidirectionally over
+/// HTTP/1.1 upgrades without requiring an extra WebSocket crate.
+async fn handle_dev_ws_proxy(
+    vite_port: u16,
+    path_and_query: String,
+    mut client_req: Request,
+) -> Response {
+    let client_upgrade = hyper::upgrade::on(&mut client_req);
+
+    let stream = match TcpStream::connect(("127.0.0.1", vite_port)).await {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+    };
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
+        Ok(c) => c,
+        Err(e) => return (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+    };
+    tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+
+    let mut upstream_req = hyper::Request::builder()
+        .method(client_req.method().clone())
+        .uri(&path_and_query)
+        .header(header::HOST, format!("127.0.0.1:{vite_port}"));
+    if let Some(h) = upstream_req.headers_mut() {
+        for (name, val) in client_req.headers() {
+            if name != header::HOST {
+                h.append(name, val.clone());
+            }
+        }
+    }
+    let upstream_req = match upstream_req.body(Full::new(Bytes::new())) {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+    };
+
+    let mut upstream_resp = match sender.send_request(upstream_req).await {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+    };
+
+    if upstream_resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+        let status = upstream_resp.status();
+        let body = upstream_resp
+            .into_body()
+            .collect()
+            .await
+            .map(|c| c.to_bytes())
+            .unwrap_or_default();
+        return (status, body).into_response();
+    }
+
+    let mut resp_builder = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
+    if let Some(h) = resp_builder.headers_mut() {
+        for (name, val) in upstream_resp.headers() {
+            h.append(name, val.clone());
+        }
+    }
+
+    let upstream_upgrade = hyper::upgrade::on(&mut upstream_resp);
+    tokio::spawn(async move {
+        if let (Ok(client_io), Ok(upstream_io)) = (client_upgrade.await, upstream_upgrade.await) {
+            let mut client_stream = TokioIo::new(client_io);
+            let mut upstream_stream = TokioIo::new(upstream_io);
+            let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream_stream).await;
+        }
+    });
+
+    resp_builder.body(Body::empty()).unwrap()
+}
+
 pub struct Runtime {
     pub router: Router,
     pub renderer: Option<Arc<dyn Renderer>>,
+    pub markdown_matcher: Arc<MarkdownMatcher>,
     _runtime_dir: Option<PathBuf>,
 }
 
@@ -492,6 +739,8 @@ pub async fn compile_runtime(
     }
 
     let mut router = Router::new();
+    let mut server_patterns = Vec::new();
+    let mut non_server_exact = Vec::new();
 
     for decl in routes {
         let built = built_routes.get(decl.pattern.as_str()).ok_or_else(|| {
@@ -501,7 +750,7 @@ pub async fn compile_runtime(
             Error::new(format!("manifest missing view {}", built.view_id))
         })?;
 
-        let (shell, server_entry) = if let Some(ref dev) = dev_dir {
+        let (mut shell, server_entry) = if let Some(ref dev) = dev_dir {
             let (client_name, server_name) = entry_files_for_framework(framework, &view.id);
             let client_path = format!("{DEV_PREFIX}@fs{dev}/entries/{client_name}");
             let server_path = format!("/@fs{dev}/entries/{server_name}");
@@ -532,10 +781,18 @@ pub async fn compile_runtime(
             RouteKind::Server {
                 loader,
                 cache_control,
+                navigation,
             } => {
                 let r = renderer.clone().ok_or_else(|| {
                     Error::new(format!("server route {} has no renderer", decl.pattern))
                 })?;
+                server_patterns.push(decl.pattern.clone());
+                let (nav_view, nav_build) = if navigation {
+                    shell = shell.with_navigation(manifest.build_id.clone());
+                    (Some(view.id.clone()), Some(manifest.build_id.clone()))
+                } else {
+                    (None, None)
+                };
                 let state = Arc::new(ServerRouteState {
                     renderer: r,
                     entry: server_entry,
@@ -544,10 +801,15 @@ pub async fn compile_runtime(
                     cache_control: cache_control
                         .unwrap_or_else(|| DEFAULT_CACHE_CONTROL.to_string()),
                     limits,
+                    navigation_view: nav_view,
+                    navigation_build: nav_build,
                 });
                 router = router.route(&route_pat, get(handle_server_route).with_state(state));
             }
             RouteKind::Static => {
+                for doc in &built.documents {
+                    non_server_exact.push(doc.path.clone());
+                }
                 if dev_dir.is_some() {
                     let r = renderer.clone().ok_or_else(|| {
                         Error::new(format!("static dev route {} has no renderer", decl.pattern))
@@ -599,6 +861,7 @@ pub async fn compile_runtime(
                 }
             }
             RouteKind::Client => {
+                non_server_exact.push(route_pat.clone());
                 let doc = shell.client_document();
                 router = router.route(
                     &route_pat,
@@ -651,6 +914,7 @@ pub async fn compile_runtime(
 
         // Serve public/ files
         for pub_asset in &manifest.public {
+            non_server_exact.push(pub_asset.url.clone());
             let mime = mime_guess::from_path(&pub_asset.file.path)
                 .first_or_octet_stream()
                 .essence_str()
@@ -670,15 +934,17 @@ pub async fn compile_runtime(
             );
         }
     } else {
-        // Dev proxy to Vite at /_bifrost/dev/{*path}
+        // Dev proxy to Vite at /_bifrost/dev/{*path} (HTTP + WebSocket HMR upgrades)
         let vite_port: u16 = std::env::var("BIFROST_VITE_PORT")
             .ok()
             .and_then(|v| v.parse().ok())
             .ok_or_else(|| Error::new("invalid or missing BIFROST_VITE_PORT"))?;
-        router = router.route(
-            &format!("{DEV_PREFIX}{{*path}}"),
-            any(handle_dev_proxy).with_state(vite_port),
-        );
+        router = router
+            .route(DEV_PREFIX, any(handle_dev_proxy).with_state(vite_port))
+            .route(
+                &format!("{DEV_PREFIX}{{*path}}"),
+                any(handle_dev_proxy).with_state(vite_port),
+            );
     }
 
     // Health check: GET /_bifrost/ready
@@ -724,9 +990,37 @@ pub async fn compile_runtime(
         }),
     );
 
+    let markdown_matcher = Arc::new(MarkdownMatcher {
+        server_patterns,
+        non_server_exact,
+    });
+
     Ok(Runtime {
         router,
         renderer,
+        markdown_matcher,
         _runtime_dir: runtime_dir,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::markdown::pattern_matches;
+
+    #[test]
+    fn pattern_matching_for_markdown_suffix() {
+        assert!(pattern_matches("/{$}", "/"));
+        assert!(!pattern_matches("/{$}", "/about"));
+        assert!(pattern_matches("/post/{slug}", "/post/hello-rust"));
+        assert!(!pattern_matches("/post/{slug}", "/post/a/b"));
+        assert!(pattern_matches("/docs/{path...}", "/docs/a/b/c"));
+    }
+
+    #[test]
+    fn gzip_encoding_roundtrip() {
+        let input = b"<html><body><h1>Hello Bifrost Rust</h1></body></html>";
+        let gz = gzip_bytes(input).unwrap();
+        assert_eq!(&gz[..2], &[0x1f, 0x8b]);
+    }
 }

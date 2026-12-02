@@ -83,6 +83,7 @@ fn validate_nonce(value: &str) -> Result<(), Error> {
 /// Immutable HTML document shell for one built view.
 #[derive(Clone)]
 pub struct Shell {
+    navigation_build: Option<String>,
     after_head: String,
     entry_url: String,
     suffix_before: String,
@@ -119,6 +120,7 @@ impl Shell {
         after.push_str(r#""></head><body><div id="app">"#);
 
         Ok(Self {
+            navigation_build: None,
             after_head: after,
             entry_url: escaped_entry.clone(),
             suffix_before: String::from(
@@ -128,6 +130,11 @@ impl Shell {
                 r#"</script><script type="module" src="{escaped_entry}"></script></body></html>"#
             ),
         })
+    }
+
+    pub fn with_navigation(mut self, build_id: impl Into<String>) -> Self {
+        self.navigation_build = Some(build_id.into());
+        self
     }
 
     pub fn render_buffered(
@@ -167,10 +174,24 @@ impl Shell {
             + self.suffix_before.len()
             + safe_props.len()
             + self.suffix_after.len()
-            + 64;
+            + 192;
         let mut buf = BytesMut::with_capacity(total);
         buf.put_slice(open.as_bytes());
+        if let Some(ref build_id) = self.navigation_build {
+            let mut esc_build = String::with_capacity(build_id.len());
+            push_escaped(&mut esc_build, build_id);
+            let mut esc_class = String::with_capacity(doc.class.len());
+            push_escaped(&mut esc_class, &doc.class);
+            buf.put_slice(b"<meta name=\"bifrost-build\" content=\"");
+            buf.put_slice(esc_build.as_bytes());
+            buf.put_slice(b"\" data-document-class=\"");
+            buf.put_slice(esc_class.as_bytes());
+            buf.put_slice(b"\"><meta name=\"bifrost-head-start\">");
+        }
         buf.put_slice(head);
+        if self.navigation_build.is_some() {
+            buf.put_slice(b"<meta name=\"bifrost-head-end\">");
+        }
         buf.put_slice(after.as_bytes());
         buf.put_slice(body);
         if doc.nonce.is_empty() {
