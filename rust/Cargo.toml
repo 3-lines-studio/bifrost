@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/bifrost",
+    "crates/bifrost-cli",
     "examples/svelte-basic",
     "examples/svelte-app-router",
 ]

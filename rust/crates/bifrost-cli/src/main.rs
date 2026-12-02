@@ -1,0 +1,515 @@
+mod app_router;
+mod builder;
+mod cargo;
+mod dev;
+mod init;
+mod navigation;
+mod oci;
+mod view;
+
+use app_router::{RouteRow, is_rust_app_router, prepare_rust_app_router};
+use bifrost::protocol::DescribeResult;
+use builder::BuildOptions;
+use cargo::{
+    cargo_build_binary, cargo_build_binary_for_target, host_arch, parse_target,
+    resolve_cargo_project,
+};
+use dev::DevOptions;
+use init::InitOptions;
+use oci::{OciOptions, parse_oci_copy};
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        usage();
+        std::process::exit(2);
+    }
+    let result = match args[1].as_str() {
+        "build" => run_build(&args[2..]).await,
+        "dev" => run_dev_cmd(&args[2..]).await,
+        "init" => run_init_cmd(&args[2..]),
+        "routes" => run_routes(&args[2..]),
+        "version" => {
+            println!("v{}-rust", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        "help" | "-h" | "--help" => {
+            usage();
+            Ok(())
+        }
+        other => Err(format!("unknown command {other:?}")),
+    };
+    if let Err(err) = result {
+        report_error(&err);
+        std::process::exit(1);
+    }
+}
+
+fn report_error(message: &str) {
+    if message.starts_with("bifrost:") {
+        eprintln!("{message}");
+    } else {
+        eprintln!("bifrost: {message}");
+    }
+}
+
+fn usage() {
+    eprintln!("usage: bifrost <build|dev|init|routes|version> [options]");
+}
+
+pub fn print_route_table(description: &DescribeResult, extra: &[RouteRow]) {
+    println!("Bifrost routes:");
+    for route in &description.spec.routes {
+        println!("  {:<12} {:<30} {}", route.kind, route.pattern, route.view);
+    }
+    for row in extra {
+        println!("  {:<12} {:<30} {}", row.kind, row.pattern, row.source);
+    }
+}
+
+fn split_flag(arg: &str) -> Option<(&str, Option<&str>)> {
+    if !arg.starts_with('-') || arg == "-" || arg == "--" {
+        return None;
+    }
+    let stripped = arg.trim_start_matches('-');
+    if let Some((k, v)) = stripped.split_once('=') {
+        Some((k, Some(v)))
+    } else {
+        Some((stripped, None))
+    }
+}
+
+fn take_value(
+    args: &[String],
+    idx: &mut usize,
+    inline: Option<&str>,
+    name: &str,
+) -> Result<String, String> {
+    if let Some(v) = inline {
+        return Ok(v.to_string());
+    }
+    if *idx + 1 >= args.len() {
+        return Err(format!("flag -{name} requires a value"));
+    }
+    *idx += 1;
+    Ok(args[*idx].clone())
+}
+
+fn parse_bool_val(inline: Option<&str>) -> Result<bool, String> {
+    match inline {
+        None => Ok(true),
+        Some("true" | "1" | "t" | "T" | "TRUE") => Ok(true),
+        Some("false" | "0" | "f" | "F" | "FALSE") => Ok(false),
+        Some(other) => Err(format!("invalid boolean value {other:?}")),
+    }
+}
+
+async fn run_build(args: &[String]) -> Result<(), String> {
+    let mut output: Option<PathBuf> = None;
+    let mut dir = PathBuf::from(".");
+    let mut static_workers: usize = 4;
+    let mut render_concurrency: usize = 0;
+    let mut render_queue: usize = 0;
+    let mut source_maps = false;
+    let mut host_bun = true;
+    let mut embed_bun = false;
+    let mut vite_config = String::new();
+    let mut target = String::new();
+    let mut asset_base = String::new();
+    let mut export_dir: Option<PathBuf> = None;
+    let mut oci_output: Option<PathBuf> = None;
+    let mut oci_ref = "bifrost-app:latest".to_string();
+    let mut oci_base = String::new();
+    let mut oci_copies = Vec::new();
+    let mut oci_envs = Vec::new();
+    let mut positional = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            positional.extend_from_slice(&args[i + 1..]);
+            break;
+        }
+        if let Some((name, inline)) = split_flag(arg) {
+            match name {
+                "output" => output = Some(PathBuf::from(take_value(args, &mut i, inline, name)?)),
+                "C" => dir = PathBuf::from(take_value(args, &mut i, inline, name)?),
+                "static-workers" => {
+                    static_workers = take_value(args, &mut i, inline, name)?
+                        .parse()
+                        .map_err(|_| "invalid --static-workers".to_string())?;
+                }
+                "render-concurrency" => {
+                    render_concurrency = take_value(args, &mut i, inline, name)?
+                        .parse()
+                        .map_err(|_| "invalid --render-concurrency".to_string())?;
+                }
+                "render-queue" => {
+                    render_queue = take_value(args, &mut i, inline, name)?
+                        .parse()
+                        .map_err(|_| "invalid --render-queue".to_string())?;
+                }
+                "sourcemaps" => source_maps = parse_bool_val(inline)?,
+                "host-bun" => host_bun = parse_bool_val(inline)?,
+                "embed-bun" => embed_bun = parse_bool_val(inline)?,
+                "vite-config" => vite_config = take_value(args, &mut i, inline, name)?,
+                "target" => target = take_value(args, &mut i, inline, name)?,
+                "asset-base" => asset_base = take_value(args, &mut i, inline, name)?,
+                "export" => {
+                    export_dir = Some(PathBuf::from(take_value(args, &mut i, inline, name)?))
+                }
+                "oci" => oci_output = Some(PathBuf::from(take_value(args, &mut i, inline, name)?)),
+                "oci-ref" => oci_ref = take_value(args, &mut i, inline, name)?,
+                "oci-base" => oci_base = take_value(args, &mut i, inline, name)?,
+                "oci-copy" => {
+                    oci_copies.push(parse_oci_copy(&take_value(args, &mut i, inline, name)?)?);
+                }
+                "oci-env" => oci_envs.push(take_value(args, &mut i, inline, name)?),
+                "h" | "help" => {
+                    eprintln!("usage: bifrost build [options] [package]");
+                    return Ok(());
+                }
+                other => return Err(format!("unknown build flag --{other}")),
+            }
+        } else {
+            positional.push(arg.clone());
+        }
+        i += 1;
+    }
+
+    if positional.len() > 1 {
+        return Err("build accepts one package path".to_string());
+    }
+    let package = positional
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| ".".to_string());
+
+    let (mut target_os, mut target_arch) = parse_target(&target)?;
+    if oci_output.is_some() && target_os.is_empty() {
+        target_os = "linux".to_string();
+        target_arch = host_arch().to_string();
+    }
+
+    let project_root = resolve_cargo_project(&dir, &package)?;
+    let route_root = is_rust_app_router(&project_root);
+    let effective_host_bun = host_bun && !embed_bun;
+
+    let mut has_server_routes = false;
+    let mut build_opts = BuildOptions {
+        package: ".".to_string(),
+        dir: project_root.clone(),
+        output,
+        static_workers,
+        source_maps,
+        host_bun: effective_host_bun,
+        vite_config,
+        asset_base,
+        target_os: target_os.clone(),
+        target_arch: target_arch.clone(),
+        export_dir: export_dir.clone(),
+        ..Default::default()
+    };
+
+    let binary_path: Option<PathBuf> = if let Some(ref r_root) = route_root {
+        let prepared =
+            prepare_rust_app_router(&project_root, r_root, render_concurrency, render_queue)?;
+        build_opts.output = Some(prepared.output.clone());
+        build_opts.route_params = prepared.route_params.clone();
+        builder::build(&build_opts, |desc| {
+            print_route_table(desc, &prepared.rows);
+            if desc.spec.routes.iter().any(|r| r.kind == "server") {
+                has_server_routes = true;
+            }
+        })
+        .await?;
+        let build_exe = export_dir.is_none() || oci_output.is_some();
+        if oci_output.is_some() {
+            Some(cargo_build_binary_for_target(
+                &project_root,
+                true,
+                &target_os,
+                &target_arch,
+            )?)
+        } else if build_exe {
+            let _ = cargo_build_binary(&project_root, true)?;
+            None
+        } else {
+            None
+        }
+    } else {
+        builder::build(&build_opts, |desc| {
+            print_route_table(desc, &[]);
+            if desc.spec.routes.iter().any(|r| r.kind == "server") {
+                has_server_routes = true;
+            }
+        })
+        .await?;
+        if oci_output.is_some() {
+            Some(cargo_build_binary_for_target(
+                &project_root,
+                true,
+                &target_os,
+                &target_arch,
+            )?)
+        } else {
+            None
+        }
+    };
+
+    if let Some(oci_path) = oci_output {
+        let bin =
+            binary_path.ok_or_else(|| "bifrost: missing compiled binary for --oci".to_string())?;
+        oci::build_oci(OciOptions {
+            output_path: oci_path,
+            binary_path: bin,
+            work_dir: dir,
+            image_ref: oci_ref,
+            target_os,
+            target_arch,
+            base_image: oci_base,
+            needs_bun: has_server_routes && effective_host_bun,
+            copy: oci_copies,
+            env: oci_envs,
+        })?;
+    }
+
+    println!("Bifrost build complete");
+    Ok(())
+}
+
+async fn run_dev_cmd(args: &[String]) -> Result<(), String> {
+    let mut dir = PathBuf::from(".");
+    let mut poll = Duration::from_millis(400);
+    let mut vite_port: u16 = 0;
+    let mut vite_config = String::new();
+    let mut prepare_only = false;
+    let mut positional = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            positional.extend_from_slice(&args[i + 1..]);
+            break;
+        }
+        if let Some((name, inline)) = split_flag(arg) {
+            match name {
+                "C" => dir = PathBuf::from(take_value(args, &mut i, inline, name)?),
+                "poll" => poll = parse_duration(&take_value(args, &mut i, inline, name)?)?,
+                "vite-port" => {
+                    vite_port = take_value(args, &mut i, inline, name)?
+                        .parse()
+                        .map_err(|_| "invalid --vite-port".to_string())?;
+                }
+                "vite-config" => vite_config = take_value(args, &mut i, inline, name)?,
+                "prepare-only" => prepare_only = parse_bool_val(inline)?,
+                "h" | "help" => {
+                    eprintln!("usage: bifrost dev [options] [package]");
+                    return Ok(());
+                }
+                other => return Err(format!("unknown dev flag --{other}")),
+            }
+        } else {
+            positional.push(arg.clone());
+        }
+        i += 1;
+    }
+
+    if positional.len() > 1 {
+        return Err("dev accepts one package path".to_string());
+    }
+    let package = positional
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| ".".to_string());
+
+    dev::run_dev(DevOptions {
+        dir,
+        package,
+        poll,
+        vite_port,
+        vite_config,
+        prepare_only,
+    })
+    .await
+}
+
+fn run_init_cmd(args: &[String]) -> Result<(), String> {
+    let mut no_install = false;
+    let mut classic = false;
+    let mut lang = "rust".to_string();
+    let mut framework = String::new();
+    let mut positional = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            positional.extend_from_slice(&args[i + 1..]);
+            break;
+        }
+        if let Some((name, inline)) = split_flag(arg) {
+            match name {
+                "no-install" => no_install = parse_bool_val(inline)?,
+                "classic" => classic = parse_bool_val(inline)?,
+                "lang" => lang = take_value(args, &mut i, inline, name)?,
+                "framework" => framework = take_value(args, &mut i, inline, name)?,
+                "h" | "help" => {
+                    eprintln!(
+                        "usage: bifrost init [--no-install] [--classic] [--framework svelte|react|solid] <directory>"
+                    );
+                    return Ok(());
+                }
+                other => return Err(format!("unknown init flag --{other}")),
+            }
+        } else {
+            positional.push(arg.clone());
+        }
+        i += 1;
+    }
+
+    if positional.len() != 1 {
+        return Err(
+            "usage: bifrost init [--no-install] [--classic] [--framework svelte|react|solid] <directory>"
+                .to_string(),
+        );
+    }
+
+    init::run_init(InitOptions {
+        directory: PathBuf::from(&positional[0]),
+        no_install,
+        classic,
+        lang,
+        framework,
+    })
+}
+
+fn run_routes(args: &[String]) -> Result<(), String> {
+    let mut dir = PathBuf::from(".");
+    let mut vite_config = String::new();
+    let mut positional = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            positional.extend_from_slice(&args[i + 1..]);
+            break;
+        }
+        if let Some((name, inline)) = split_flag(arg) {
+            match name {
+                "C" => dir = PathBuf::from(take_value(args, &mut i, inline, name)?),
+                "vite-config" => vite_config = take_value(args, &mut i, inline, name)?,
+                "h" | "help" => {
+                    eprintln!("usage: bifrost routes [options] [package]");
+                    return Ok(());
+                }
+                other => return Err(format!("unknown routes flag --{other}")),
+            }
+        } else {
+            positional.push(arg.clone());
+        }
+        i += 1;
+    }
+
+    if positional.len() > 1 {
+        return Err("routes accepts one package path".to_string());
+    }
+    let package = positional
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| ".".to_string());
+
+    let project_root = resolve_cargo_project(&dir, &package)?;
+    let mut opts = BuildOptions {
+        package: ".".to_string(),
+        dir: project_root.clone(),
+        vite_config,
+        ..Default::default()
+    };
+    let extra = if let Some(r_root) = is_rust_app_router(&project_root) {
+        let prepared = prepare_rust_app_router(&project_root, &r_root, 0, 0)?;
+        opts.output = Some(prepared.output);
+        prepared.rows
+    } else {
+        Vec::new()
+    };
+    let description = builder::describe(&opts)?;
+    print_route_table(&description, &extra);
+    Ok(())
+}
+
+fn parse_duration(s: &str) -> Result<Duration, String> {
+    let trimmed = s.trim();
+    if let Some(ms) = trimmed.strip_suffix("ms") {
+        let n: u64 = ms.parse().map_err(|_| format!("invalid duration {s:?}"))?;
+        return Ok(Duration::from_millis(n));
+    }
+    if let Some(secs) = trimmed.strip_suffix('s') {
+        let n: f64 = secs
+            .parse()
+            .map_err(|_| format!("invalid duration {s:?}"))?;
+        return Ok(Duration::from_secs_f64(n.max(0.05)));
+    }
+    let ms: u64 = trimmed
+        .parse()
+        .map_err(|_| format!("invalid duration {s:?}"))?;
+    Ok(Duration::from_millis(ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_router::route_pattern;
+
+    #[test]
+    fn route_pattern_matches_go_rules() {
+        assert_eq!(route_pattern(".").unwrap().0, "/{$}");
+        assert_eq!(route_pattern("about").unwrap().0, "/about");
+        let (pat, params) = route_pattern("posts/slug_").unwrap();
+        assert_eq!(pat, "/posts/{slug}");
+        assert_eq!(params.len(), 1);
+        assert_eq!(params[0].name, "slug");
+        assert!(!params[0].segments);
+
+        let (pat, params) = route_pattern("docs/path__").unwrap();
+        assert_eq!(pat, "/docs/{path...}");
+        assert_eq!(params.len(), 1);
+        assert!(params[0].segments);
+
+        let (pat, params) = route_pattern("marketing~/pricing").unwrap();
+        assert_eq!(pat, "/pricing");
+        assert!(params.is_empty());
+
+        assert!(route_pattern("[id]").is_err());
+        assert!(route_pattern("(group)").is_err());
+    }
+
+    #[test]
+    fn parse_target_validates() {
+        assert_eq!(parse_target("").unwrap(), (String::new(), String::new()));
+        assert_eq!(
+            parse_target("linux/arm64").unwrap(),
+            ("linux".into(), "arm64".into())
+        );
+        assert!(parse_target("windows/amd64").is_err());
+        assert!(parse_target("linux/386").is_err());
+    }
+
+    #[test]
+    fn parse_oci_copy_validates() {
+        let cp = parse_oci_copy("migrations:/app/migrations").unwrap();
+        assert_eq!(cp.src, "migrations");
+        assert_eq!(cp.dst, "/app/migrations");
+        let cp2 = parse_oci_copy("data").unwrap();
+        assert_eq!(cp2.src, "data");
+        assert_eq!(cp2.dst, "");
+        assert!(parse_oci_copy("").is_err());
+        assert!(parse_oci_copy("a:").is_err());
+    }
+}

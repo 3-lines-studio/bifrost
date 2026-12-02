@@ -1,13 +1,21 @@
 # Bifrost for Rust (`rust/`)
 
-Serve Vite-built **Svelte 5** (plus React and SolidJS) pages from an ordinary **Axum** application, with Bun SSR behind a pluggable `Renderer` trait, static prerendering, single-binary asset embedding, Markdown resolution, and Dockerless OCI packaging.
+Serve Vite-built **Svelte 5** (plus React and SolidJS) pages from an ordinary **Axum** application, with Bun SSR behind a pluggable `Renderer` trait, static prerendering, single-binary asset embedding, Markdown resolution, observability hooks, systemd socket activation, scale-to-zero idle shutdown, and Dockerless OCI packaging.
+
+Zero Go required: `rust/crates/bifrost-cli` provides the native Rust `bifrost` CLI (`init`, `routes`, `dev`, `build`, `version`).
+
+## Install the Rust CLI
+
+```sh
+cargo install --path rust/crates/bifrost-cli
+```
 
 ## Quick start
 
-Scaffold a new Rust + Svelte 5 App Router project:
+Scaffold a new Rust + Svelte 5 App Router project (or pass `--framework react|solid`):
 
 ```sh
-bifrost init --lang rust ./myapp
+bifrost init ./myapp
 cd myapp
 bun install
 bifrost dev .
@@ -16,8 +24,10 @@ bifrost dev .
 Pass `--classic` for the explicit Axum builder router instead of the file-based App Router:
 
 ```sh
-bifrost init --lang rust --classic ./myapp
+bifrost init --classic ./myapp
 ```
+
+> Note: the Go CLI also supports Rust projects via `bifrost init --lang rust` and Cargo auto-detection.
 
 ## App Router conventions (`app/`)
 

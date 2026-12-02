@@ -365,10 +365,11 @@ Linux amd64 and arm64 production, containers, and macOS development. Windows is 
 
 ## Rust + Svelte
 
-Bifrost also ships an Axum-native Rust runtime crate under [rust/](rust/README.md) sharing the exact same Schema 5 build protocol, Vite pipeline, Svelte 5 view layer, Bun IPC renderer, and Dockerless `--oci` packager:
+Bifrost also ships an Axum-native Rust runtime crate (`rust/crates/bifrost`) and a standalone Rust CLI (`rust/crates/bifrost-cli`, zero Go required) under [rust/](rust/README.md), sharing the exact same Schema 5 build protocol, Vite pipeline, Svelte/React/Solid view layers, Bun IPC renderer, and Dockerless `--oci` packager:
 
 ```sh
-bifrost init --lang rust ./myapp
+cargo install --path rust/crates/bifrost-cli
+bifrost init ./myapp
 cd myapp
 bun install
 bifrost dev .

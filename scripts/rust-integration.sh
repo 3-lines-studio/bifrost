@@ -15,7 +15,8 @@ trap cleanup EXIT
 
 cd "$root"
 (cd rust/examples/svelte-app-router && bun install --frozen-lockfile >/dev/null 2>&1 || bun install >/dev/null)
-go run ./cmd/bifrost build ./rust/examples/svelte-app-router
+cargo build --release --manifest-path rust/Cargo.toml -p bifrost-cli
+./rust/target/release/bifrost build ./rust/examples/svelte-app-router
 
 BIFROST_ADDR="127.0.0.1:$port" ./rust/target/release/svelte-app-router >/tmp/bifrost-rust-integration.log 2>&1 &
 pid=$!

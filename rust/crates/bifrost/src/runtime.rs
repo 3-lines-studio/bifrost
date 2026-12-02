@@ -1404,6 +1404,7 @@ mod tests {
             schema: SCHEMA,
             spec_hash: "abc".into(),
             build_id: "def".into(),
+            toolchain: Default::default(),
             runtime: None,
             runtime_kind: String::new(),
             asset_base: String::new(),

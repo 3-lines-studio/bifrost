@@ -87,82 +87,105 @@ pub struct DocumentAttributes {
     pub nonce: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Toolchain {
+    #[serde(default)]
+    pub bifrost: String,
+    #[serde(default)]
+    pub bun: String,
+    #[serde(default)]
+    pub vite: String,
+    #[serde(default)]
+    pub view: String,
+    #[serde(default)]
+    pub view_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Manifest {
     pub schema: u32,
     pub spec_hash: String,
     pub build_id: String,
+    #[serde(default)]
+    pub toolchain: Toolchain,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<FileRef>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub runtime_kind: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub asset_base: String,
     pub views: Vec<BuiltView>,
     pub routes: Vec<BuiltRoute>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub client_files: Vec<FileRef>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub public: Vec<PublicAsset>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub encoded: Vec<EncodedFile>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicAsset {
     pub url: String,
     pub file: FileRef,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuiltView {
     pub id: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub mode: String,
     pub client: AssetSet,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<ServerAssets>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerAssets {
     pub entry: FileRef,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub imports: Vec<FileRef>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetSet {
     pub entry: FileRef,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub styles: Vec<FileRef>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub imports: Vec<FileRef>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuiltRoute {
     pub pattern: String,
     pub kind: String,
     pub view_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub documents: Vec<Document>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Document {
     pub path: String,
     pub file: FileRef,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub props: Option<Box<serde_json::value::RawValue>>,
     #[serde(default)]
     pub document: DocumentAttributes,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EncodedFile {
     pub path: String,
@@ -170,7 +193,7 @@ pub struct EncodedFile {
     pub file: FileRef,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileRef {
     pub path: String,

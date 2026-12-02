@@ -1,0 +1,24 @@
+[package]
+name = "bifrost-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Rust CLI for Bifrost (init, routes, build, dev) without requiring Go."
+
+[[bin]]
+name = "bifrost"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+bifrost = { path = "../bifrost" }
+flate2 = "1"
+hex = "0.4"
+libc = "0.2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+ureq = { version = "2", features = ["json"] }

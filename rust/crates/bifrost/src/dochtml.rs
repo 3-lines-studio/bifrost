@@ -337,6 +337,32 @@ pub fn asset_url(path: &str, base: &str) -> String {
     }
 }
 
+/// Validates and normalizes an optional external asset base URL (such as
+/// `https://cdn.example.com`) used to prefix `/_bifrost/dist/` URLs.
+pub fn normalize_asset_base(value: &str) -> Result<String, Error> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if !trimmed.starts_with("https://")
+        && !trimmed.starts_with("http://")
+        && !trimmed.starts_with('/')
+    {
+        return Err(Error::new(
+            "asset base must start with https://, http://, or /",
+        ));
+    }
+    if trimmed.chars().any(|c| {
+        matches!(
+            c,
+            ' ' | '\t' | '\r' | '\n' | '"' | '\'' | '<' | '>' | '?' | '#'
+        )
+    }) {
+        return Err(Error::new("asset base contains an invalid character"));
+    }
+    Ok(trimmed.trim_end_matches('/').to_string())
+}
+
 fn push_escaped(dst: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {
