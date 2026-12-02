@@ -6,12 +6,11 @@ Bifrost deploys as one Go binary plus a Bun process that renders Server pages. T
 
 | App | Binary | Bun on the host |
 | --- | --- | --- |
-| App Router, default build | 9.4 MB | yes |
+| App Router, default Server build | 9.4 MB | yes |
 | App Router, `--embed-bun` | 118 MB | no |
-| Classic router, Server routes, `--embed-bun` | 118 MB | no |
-| Classic router, only Static and Client routes | 9 MB | no |
+| App Router, Static and Client routes only | 9 MB | no |
 
-App Router pages default to Server rendering, so a dynamic App Router deploy carries the renderer (either `bun` on the host or `--embed-bun`). Pages that export `Static` or `const Mode = "static"` / `"client"` in `page.go` prerender at build time or mount on the client; an app with only Static and Client routes never starts Bun at runtime.
+App Router pages default to Server rendering, so a dynamic App Router deploy carries the renderer (either `bun` on the host or `--embed-bun`). Pages that export `Static` or `const Mode = "static"` / `"client"` in `page.go` (or `static_pages` / `MODE` in `page.rs`) prerender at build time or mount on the client; an app with only Static and Client routes never starts Bun at runtime.
 
 ## Build
 
@@ -23,7 +22,7 @@ go tool bifrost build --asset-base https://cdn.example.com .
 go tool bifrost build --export ./out .
 ```
 
-For the App Router this writes `.bifrost/bifrost-app`: the deployable binary, built with `-trimpath -buildvcs=false -ldflags=-s -w`. For the classic router it writes `.bifrost` and the generated `zz_bifrost_gen.go`, and you run `CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o app .` yourself.
+For Go App Router projects, `bifrost build` writes `.bifrost/bifrost-app`: the deployable binary, built with `-trimpath -buildvcs=false -ldflags=-s -w`. For Rust App Router projects, pass `--bin-out ./app` or use the Cargo release binary.
 
 - `--target linux/amd64|linux/arm64` cross-compiles cleanly from macOS or Linux: the `describe` and `generate` phases stay native to the build host, while the final Go binary (and `--embed-bun` renderer) targets the requested platform with `CGO_ENABLED=0`.
 - `--asset-base https://cdn.example.com` prefixes `/_bifrost/dist/` asset URLs in Vite and the emitted HTML so immutable build assets can be served from Cloudflare R2 or a CDN (`BIFROST_ASSET_BASE` can also override the origin at runtime).

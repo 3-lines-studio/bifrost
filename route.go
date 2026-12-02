@@ -66,8 +66,9 @@ func (k routeKind) String() string {
 	}
 }
 
-// Route is an immutable page declaration. Use Server, Static, or Client to
-// construct one.
+// Route is an immutable low-level page declaration used by generated App Router
+// mains and advanced programmatic apps. Standard applications should define
+// routes with files under app/ instead of constructing Route values directly.
 type Route struct {
 	pattern      string
 	view         string
@@ -78,8 +79,9 @@ type Route struct {
 	cacheControl string
 }
 
-// Server declares a page rendered on each request. A nil loader supplies empty
-// props.
+// Server declares a page rendered on each request for the low-level
+// programmatic router. Standard applications should use app/**/page.tsx (or
+// page.svelte) with an optional Load function in page.go instead.
 func Server(pattern, view string, load Loader) Route {
 	return Route{
 		pattern: pattern,
@@ -89,8 +91,9 @@ func Server(pattern, view string, load Loader) Route {
 	}
 }
 
-// Static declares a page rendered during the production build. A nil generator
-// is valid only for an exact route and emits that route's own path.
+// Static declares a page rendered during the production build for the low-level
+// programmatic router. Standard applications should export Static or
+// Mode = "static" in app/**/page.go instead.
 func Static(pattern, view string, generate Generator) Route {
 	return Route{
 		pattern:  pattern,
@@ -100,7 +103,9 @@ func Static(pattern, view string, generate Generator) Route {
 	}
 }
 
-// Client declares a page mounted only in the browser.
+// Client declares a page mounted only in the browser for the low-level
+// programmatic router. Standard applications should export Mode = "client" in
+// app/**/page.go instead.
 func Client(pattern, view string) Route {
 	return Route{
 		pattern: pattern,

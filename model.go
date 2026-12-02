@@ -19,8 +19,11 @@ import (
 	viewlayer "github.com/3-lines-studio/bifrost/internal/view"
 )
 
-// Config is the complete input to New. Its slices are copied during app
-// construction.
+// Config is the input to New. Its slices are copied during app construction.
+//
+// Most applications should use the file-based App Router (app/) and customize
+// Config via app/server.go's Configure(*bifrost.Config) hook rather than
+// calling New directly.
 type Config struct {
 	// SourceRoot is the directory against which frontend view paths resolve. An
 	// empty value means the current directory.
@@ -62,6 +65,11 @@ type App struct {
 // New validates declarations, runs plugin registration, and starts the
 // production runtime. Build phases may omit Assets; normal applications may
 // not.
+//
+// New is the low-level programmatic API used by generated App Router mains and
+// advanced custom host embeddings. Standard applications should use the
+// file-based App Router (app/) with "bifrost init", "bifrost dev", and
+// "bifrost build" instead of calling New directly.
 func New(config Config) (*App, error) {
 	app, err := newApp(config)
 	if err != nil {

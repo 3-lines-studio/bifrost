@@ -405,7 +405,7 @@ fn run_init_cmd(args: &[String]) -> Result<(), String> {
                 "framework" => framework = take_value(args, &mut i, inline, name)?,
                 "h" | "help" => {
                     eprintln!(
-                        "usage: bifrost init [--no-install] [--classic] [--framework svelte|react|solid] <directory>"
+                        "usage: bifrost init [--no-install] [--framework svelte|react|solid] <directory>"
                     );
                     return Ok(());
                 }
@@ -419,7 +419,7 @@ fn run_init_cmd(args: &[String]) -> Result<(), String> {
 
     if positional.len() != 1 {
         return Err(
-            "usage: bifrost init [--no-install] [--classic] [--framework svelte|react|solid] <directory>"
+            "usage: bifrost init [--no-install] [--framework svelte|react|solid] <directory>"
                 .to_string(),
         );
     }

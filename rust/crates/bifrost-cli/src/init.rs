@@ -34,6 +34,11 @@ pub fn run_init(opts: InitOptions) -> Result<(), String> {
     if opts.classic && framework != Framework::Svelte {
         return Err("bifrost: --classic supports only the svelte view layer".to_string());
     }
+    if opts.classic {
+        eprintln!(
+            "bifrost: note: --classic scaffolds the advanced/legacy programmatic router; most apps should use the default App Router"
+        );
+    }
 
     let directory = if opts.directory.is_absolute() {
         opts.directory

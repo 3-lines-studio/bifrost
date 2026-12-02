@@ -2,6 +2,13 @@
 //! an ordinary Axum application with Bun SSR, static prerendering, typegen,
 //! Markdown resolution, observability hooks, systemd socket activation, and
 //! single-binary asset embedding.
+//!
+//! Most applications should use the file-based **App Router** under `app/`
+//! (scaffolded with `bifrost init`), where `app/**/page.svelte` (or `page.tsx`),
+//! `page.rs`, `layout.rs`, `route.rs`, `middleware.rs`, and `server.rs` are
+//! discovered automatically and `src/main.rs` simply includes the generated
+//! router. [`Bifrost::builder`] is the low-level programmatic runtime API
+//! targeted by the App Router code generator and advanced custom embeddings.
 
 pub mod app_router;
 pub mod dochtml;
@@ -122,7 +129,12 @@ struct PendingRoute {
     props_ts: Option<String>,
 }
 
-/// Builder for a [`Bifrost`] application.
+/// Low-level programmatic builder for a [`Bifrost`] application.
+///
+/// Most applications should use the file-based App Router (`app/`) instead of
+/// wiring routes manually with `Bifrost::builder()`. This builder is the
+/// underlying runtime API used by generated App Router mains and advanced
+/// custom host embeddings.
 pub struct Builder {
     framework: String,
     source_root: Option<PathBuf>,

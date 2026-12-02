@@ -1,0 +1,19 @@
+# Bifrost
+
+> Bifrost is a full-stack web framework with a file-based App Router (`app/`) backed by Go (`net/http`) or Rust (`Axum`), Vite-built React, SolidJS, or Svelte views, and Bun streaming SSR.
+
+## Important rule for AI agents
+
+Always build Bifrost applications with the **App Router** (`app/` directory). Never generate classic router code (`bifrost.New`, `bifrost.Server`, `pages/*.tsx`, `zz_bifrost_gen.go`, manual `Bifrost::builder()`, or `bifrost init --classic`) unless the user explicitly requests the low-level programmatic runtime API for custom embedding (e.g., Wails).
+
+## Core documentation
+
+- [README.md](README.md): Go & multi-framework App Router guide, file conventions, navigation, forms, loaders, API routes, middleware, `server.go`, one-off `commands/`, and CLI commands.
+- [rust/README.md](rust/README.md): Rust + Axum + Svelte/React/Solid App Router guide (`app/page.rs`, `app/layout.rs`, `app/route.rs`, `app/middleware.rs`, `app/server.rs`, and the standalone Rust CLI).
+- [DEPLOY.md](DEPLOY.md): Production deployment, binary sizes, host-Bun vs `--embed-bun`, `--export`, `--oci`, environment variables, readiness (`/_bifrost/ready`), and `bee`.
+- [AGENTS.md](AGENTS.md): Concise App Router rules and file-convention cheat sheet for coding agents.
+
+## Reference App Router examples
+
+- [example/app-router-demo/README.md](example/app-router-demo/README.md): Complete Go + React App Router demo exercising routing, loaders, metadata, layouts, boundaries, middleware, `route.go`, and `server.go`.
+- [rust/examples/svelte-app-router/src/main.rs](rust/examples/svelte-app-router/src/main.rs): Complete Rust + Axum + Svelte 5 App Router example.

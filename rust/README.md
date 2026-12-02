@@ -1,6 +1,8 @@
 # Bifrost for Rust (`rust/`)
 
-Serve Vite-built **Svelte 5** (plus React and SolidJS) pages from an ordinary **Axum** application, with Bun SSR behind a pluggable `Renderer` trait, static prerendering, single-binary asset embedding, Markdown resolution, observability hooks, systemd socket activation, scale-to-zero idle shutdown, and Dockerless OCI packaging.
+Serve Vite-built **Svelte 5** (plus React and SolidJS) pages from an ordinary **Axum** application using Bifrost's file-based **App Router** (`app/`), with Bun SSR behind a pluggable `Renderer` trait, static prerendering, single-binary asset embedding, Markdown resolution, observability hooks, systemd socket activation, scale-to-zero idle shutdown, and Dockerless OCI packaging.
+
+> **Always use the App Router (`app/`).** `src/main.rs` is a single `include!("../.bifrost/app/app_router.rs");` line — `bifrost dev` and `bifrost build` discover routes, loaders, APIs, and middleware under `app/` automatically.
 
 Zero Go required: `rust/crates/bifrost-cli` provides the native Rust `bifrost` CLI (`init`, `routes`, `dev`, `build`, `version`).
 
@@ -21,18 +23,75 @@ bun install
 bifrost dev .
 ```
 
-Pass `--classic` for the explicit Axum builder router instead of the file-based App Router:
-
-```sh
-bifrost init --classic ./myapp
-```
-
 > Note: the Go CLI also supports Rust projects via `bifrost init --lang rust` and Cargo auto-detection.
 
 ## App Router conventions (`app/`)
 
-- `app/layout.svelte` — shared nested layouts (state preserved across client navigations via `virtual:bifrost/navigation`)
-- `app/**/page.svelte` — route view (`<svelte:head>`, `export const metadata`, or `export function generateMetadata(props)`)
+```sh
+app/
+  layout.svelte       # shared root layout (stays mounted across navigations)
+  layout.rs           # optional shared layout loader (props merge into child pages)
+  page.svelte         # GET /
+  page.rs             # optional Rust loader / static generator / mode / cache
+  posts/
+    slug_/
+      page.svelte     # GET /posts/{slug}
+      page.rs         # loader for /posts/{slug}
+  api/
+    health/
+      route.rs        # GET /api/health
+  middleware.rs       # directory-scoped Axum middleware
+  server.rs           # optional configure(Router) / serve(Router) overrides
+  not-found.svelte    # 404 boundary
+  error.svelte        # error boundary
+```
+
+```rust
+// app/page.rs
+use axum::extract::{Query, Request};
+use axum::RequestExt;
+use bifrost::{Document, LoaderError, PageData};
+use serde::Serialize;
+use std::collections::HashMap;
+
+#[derive(Serialize)]
+pub struct HomeProps {
+    pub name: String,
+}
+
+pub async fn load(mut req: Request) -> Result<PageData<HomeProps>, LoaderError> {
+    let Query(query) = req
+        .extract_parts::<Query<HashMap<String, String>>>()
+        .await
+        .unwrap_or(Query(HashMap::new()));
+    let name = query.get("name").cloned().unwrap_or_default();
+    Ok(PageData::new(HomeProps { name }).document(Document {
+        lang: "en".into(),
+        ..Default::default()
+    }))
+}
+```
+
+```svelte
+<!-- app/page.svelte -->
+<script module>
+  export const metadata = { title: "Bifrost" };
+</script>
+
+<script lang="ts">
+  let { name = "World" } = $props();
+</script>
+
+<main class="p-6">
+  <h1 class="text-2xl font-bold">Hello {name}</h1>
+</main>
+```
+
+File reference:
+
+- `app/layout.svelte` (or `layout.tsx`) — shared nested layouts (state preserved across client navigations via `virtual:bifrost/navigation`)
+- `app/**/layout.rs` — optional Rust layout loader (`pub async fn load(req: Request) -> Result<PageData<T>, LoaderError>`), whose props merge down into every server-rendered page below it
+- `app/**/page.svelte` (or `page.tsx`) — route view (`<svelte:head>`, `export const metadata`, or `export function generateMetadata(props)`)
 - `app/**/page.rs` — optional Rust loader / static generator / mode / cache:
   - `pub async fn load(req: axum::extract::Request) -> Result<bifrost::PageData<T>, bifrost::LoaderError>`
   - `pub async fn static_pages() -> Result<Vec<bifrost::StaticPage>, bifrost::Error>`
@@ -40,30 +99,12 @@ bifrost init --classic ./myapp
   - `pub const CACHE: &str = "public, s-maxage=60";`
 - `app/**/route.rs` — Axum API handlers (`pub async fn get|post|put|patch|delete|head|options`)
 - `app/**/middleware.rs` — directory-scoped Axum middleware (`pub async fn middleware(req: Request, next: Next) -> Response`)
+- `app/server.rs` — optional root hooks: `pub fn configure(router: axum::Router) -> axum::Router` and/or `pub async fn serve(router: axum::Router) -> Result<(), Box<dyn std::error::Error>>`
 - `app/**/not-found.svelte` & `app/**/error.svelte` — 404 and error boundaries
-- Dynamic segments use `slug_/` (`/{slug}`) and catch-all segments use `slug__/` (`/{slug...}`), matching Bifrost Go.
+- Dynamic segments use `slug_/` (`/{slug}`), catch-all segments use `slug__/` (`/{slug...}`), route groups use `group~/`, and private folders use `_name/`, matching Bifrost Go.
+- `bifrost build`, `dev`, and `routes` emit `.bifrost/types.d.ts` with typed route params and `PageProps` derived from your `page.rs` / `layout.rs` structs.
 
-## Classic Router + Typegen (`bifrost::TS`)
-
-```rust
-use axum::routing::get;
-use axum::{Json, Router};
-use bifrost::{Bifrost, PageData, TS};
-use include_dir::{include_dir, Dir};
-use serde::Serialize;
-
-static ASSETS: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/.bifrost");
-
-#[derive(Serialize, TS)]
-#[ts(crate = "bifrost::ts_rs")]
-struct HomeProps {
-    name: String,
-}
-
-// `server_typed` automatically emits `bifrost.d.ts` with `PageProps<"/{$}">` for Svelte.
-```
-
-See [examples/svelte-basic](examples/svelte-basic/src/main.rs) and [examples/svelte-app-router](examples/svelte-app-router/src/main.rs).
+See [examples/svelte-app-router](examples/svelte-app-router/src/main.rs) for a complete App Router project.
 
 ## Commands & Checks
 
@@ -71,6 +112,7 @@ See [examples/svelte-basic](examples/svelte-basic/src/main.rs) and [examples/sve
 bifrost routes ./rust/examples/svelte-app-router
 bifrost dev ./rust/examples/svelte-app-router
 bifrost build ./rust/examples/svelte-app-router
+bifrost build --bin-out ./myapp ./rust/examples/svelte-app-router
 bifrost build --oci ./app.tar --oci-ref myapp:latest ./rust/examples/svelte-app-router
 ```
 
@@ -81,3 +123,7 @@ make rust-test         # cargo test across rust/ workspace
 make rust-clippy       # cargo clippy --all-targets -- -D warnings
 make rust-integration  # Playwright Chromium E2E (SSR, Svelte 5 hydration, client nav, boundaries, static)
 ```
+
+## Advanced: low-level builder API
+
+99% of Rust applications should use the file-based App Router (`app/`) above. `Bifrost::builder()` is the underlying runtime API targeted by the App Router code generator; only call it directly in advanced embedding scenarios where a custom host binary must own `main.rs` and wire Axum routes manually.

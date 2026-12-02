@@ -18,7 +18,7 @@ var moduleCleaner = regexp.MustCompile(`[^a-zA-Z0-9._/-]+`)
 func runInit(args []string) error {
 	flags := flag.NewFlagSet("init", flag.ContinueOnError)
 	noInstall := flags.Bool("no-install", false, "skip running go get, go mod tidy, and bun install after scaffolding")
-	classic := flags.Bool("classic", false, "scaffold the classic router instead of the App Router")
+	classic := flags.Bool("classic", false, "advanced/legacy: scaffold the manual programmatic router (not recommended; prefer the default App Router)")
 	langName := flags.String("lang", "go", "backend language: go or rust")
 	frameworkName := flags.String("framework", "", "view framework: react, solid, or svelte (defaults to react for Go, svelte for Rust)")
 	if err := flags.Parse(args); err != nil {
@@ -26,7 +26,7 @@ func runInit(args []string) error {
 	}
 	rest := flags.Args()
 	if len(rest) != 1 {
-		return fmt.Errorf("usage: bifrost init [--no-install] [--classic] [--lang go|rust] [--framework react|solid|svelte] <directory>")
+		return fmt.Errorf("usage: bifrost init [--no-install] [--lang go|rust] [--framework react|solid|svelte] <directory>")
 	}
 	lang := strings.ToLower(strings.TrimSpace(*langName))
 	if lang != "go" && lang != "rust" {
@@ -49,6 +49,9 @@ func runInit(args []string) error {
 	}
 	if lang == "rust" && *classic && framework.Name() != "svelte" {
 		return fmt.Errorf("bifrost: --lang rust --classic supports only the svelte view layer")
+	}
+	if *classic {
+		fmt.Fprintln(os.Stderr, "bifrost: note: --classic scaffolds the advanced/legacy programmatic router; most apps should use the default App Router")
 	}
 	directory, err := filepath.Abs(rest[0])
 	if err != nil {
