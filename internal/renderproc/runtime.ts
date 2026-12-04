@@ -32,6 +32,34 @@ function frame(kind: number, payload?: Uint8Array | string): Uint8Array {
   return output;
 }
 
+function packBuffered(head: string, body: string | Uint8Array): Uint8Array {
+  const headBytes = head.length > 0 ? encoder.encode(head) : emptyBuffer;
+  const bodyBytes = typeof body === "string"
+    ? (body.length > 0 ? encoder.encode(body) : emptyBuffer)
+    : body;
+  const total = 5 + headBytes.length + (bodyBytes.length > 0 ? 5 + bodyBytes.length : 0) + 5;
+  const out = new Uint8Array(total);
+  const view = new DataView(out.buffer);
+  let off = 0;
+  out[off] = HEAD;
+  view.setUint32(off + 1, headBytes.length, false);
+  off += 5;
+  if (headBytes.length > 0) {
+    out.set(headBytes, off);
+    off += headBytes.length;
+  }
+  if (bodyBytes.length > 0) {
+    out[off] = BODY;
+    view.setUint32(off + 1, bodyBytes.length, false);
+    off += 5;
+    out.set(bodyBytes, off);
+    off += bodyBytes.length;
+  }
+  out[off] = DONE;
+  view.setUint32(off + 1, 0, false);
+  return out;
+}
+
 async function send(ws: Socket<State>, state: State, data: Uint8Array) {
   let rest = data;
   while (rest.length > 0) {
@@ -73,6 +101,12 @@ async function render(ws: Socket<State>, state: State, payload: Uint8Array) {
     }
     const rendered = await module.render(input.props ?? {}, controller.signal, { headOnly: Boolean(input.headOnly) });
     const head = typeof rendered.head === "string" ? rendered.head : "";
+    if (typeof rendered.body === "string" || rendered.body instanceof Uint8Array) {
+      if (!state.closed) {
+        await send(ws, state, packBuffered(head, rendered.body));
+      }
+      return;
+    }
     const body: ReadableStream<Uint8Array> = rendered.body;
     if (!body || typeof body.getReader !== "function") {
       throw new Error(`module ${input.entry} returned an invalid body stream`);

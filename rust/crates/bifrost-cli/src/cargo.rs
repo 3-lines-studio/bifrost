@@ -109,19 +109,49 @@ pub fn bun_compile_target(target_os: &str, target_arch: &str) -> String {
     format!("bun-{target_os}-{bun_arch}")
 }
 
-fn rust_target_triple(target_os: &str, target_arch: &str) -> Result<&'static str, String> {
+fn rust_target_triple(
+    target_os: &str,
+    target_arch: &str,
+    prefer_musl: bool,
+) -> Result<&'static str, String> {
     if target_os.is_empty() || target_arch.is_empty() {
         return Ok("");
     }
     match (target_os, target_arch) {
-        ("linux", "amd64") => Ok("x86_64-unknown-linux-gnu"),
-        ("linux", "arm64") => Ok("aarch64-unknown-linux-gnu"),
+        ("linux", "amd64") => {
+            if prefer_musl && has_rustup_target("x86_64-unknown-linux-musl") {
+                Ok("x86_64-unknown-linux-musl")
+            } else {
+                Ok("x86_64-unknown-linux-gnu")
+            }
+        }
+        ("linux", "arm64") => {
+            if prefer_musl && has_rustup_target("aarch64-unknown-linux-musl") {
+                Ok("aarch64-unknown-linux-musl")
+            } else {
+                Ok("aarch64-unknown-linux-gnu")
+            }
+        }
         ("darwin", "amd64") => Ok("x86_64-apple-darwin"),
         ("darwin", "arm64") => Ok("aarch64-apple-darwin"),
         _ => Err(format!(
             "bifrost: unsupported Rust cross-compile target {target_os}/{target_arch}"
         )),
     }
+}
+
+pub fn has_rustup_target(triple: &str) -> bool {
+    Command::new("rustup")
+        .args(["target", "list", "--installed"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|line| line.trim() == triple)
+        })
+        .unwrap_or(false)
 }
 
 pub fn which(bin: &str) -> Option<PathBuf> {
@@ -141,10 +171,22 @@ struct CargoMessage {
     reason: String,
     #[serde(default)]
     executable: Option<String>,
+    #[serde(default)]
+    message: Option<CargoCompilerMessage>,
+}
+
+#[derive(Deserialize)]
+struct CargoCompilerMessage {
+    #[serde(default)]
+    rendered: Option<String>,
 }
 
 pub fn cargo_build_binary(crate_dir: &Path, release: bool) -> Result<PathBuf, String> {
-    cargo_build_binary_for_target(crate_dir, release, "", "")
+    cargo_build_binary_with_features(crate_dir, release, "", "", false, &[])
+}
+
+pub fn cargo_build_dev_binary(crate_dir: &Path) -> Result<PathBuf, String> {
+    cargo_build_binary_with_features(crate_dir, false, "", "", false, &["bifrost/dev"])
 }
 
 pub fn cargo_build_binary_for_target(
@@ -152,11 +194,27 @@ pub fn cargo_build_binary_for_target(
     release: bool,
     target_os: &str,
     target_arch: &str,
+    prefer_musl: bool,
 ) -> Result<PathBuf, String> {
-    let triple = rust_target_triple(target_os, target_arch)?;
+    cargo_build_binary_with_features(crate_dir, release, target_os, target_arch, prefer_musl, &[])
+}
+
+fn cargo_build_binary_with_features(
+    crate_dir: &Path,
+    release: bool,
+    target_os: &str,
+    target_arch: &str,
+    prefer_musl: bool,
+    features: &[&str],
+) -> Result<PathBuf, String> {
+    let triple = rust_target_triple(target_os, target_arch, prefer_musl)?;
     let mut args: Vec<&str> = Vec::new();
-    if !triple.is_empty() && (target_os != host_os() || target_arch != host_arch()) {
-        if which("cargo-zigbuild").is_some() {
+    let is_cross = !triple.is_empty()
+        && (target_os != host_os() || target_arch != host_arch() || triple.ends_with("-musl"));
+    if is_cross {
+        if (target_os != host_os() || target_arch != host_arch())
+            && which("cargo-zigbuild").is_some()
+        {
             args.push("zigbuild");
         } else {
             args.push("build");
@@ -169,6 +227,11 @@ pub fn cargo_build_binary_for_target(
     args.push("--message-format=json");
     if release {
         args.push("--release");
+    }
+    let joined_features = features.join(",");
+    if !joined_features.is_empty() {
+        args.push("--features");
+        args.push(&joined_features);
     }
 
     let mut child = Command::new("cargo")
@@ -186,12 +249,17 @@ pub fn cargo_build_binary_for_target(
     let mut executable: Option<String> = None;
     for line in BufReader::new(stdout).lines() {
         let line = line.map_err(|e| format!("bifrost: read cargo output: {e}"))?;
-        if let Ok(msg) = serde_json::from_str::<CargoMessage>(&line)
-            && msg.reason == "compiler-artifact"
-            && let Some(exe) = msg.executable
-            && !exe.is_empty()
-        {
-            executable = Some(exe);
+        if let Ok(msg) = serde_json::from_str::<CargoMessage>(&line) {
+            if msg.reason == "compiler-artifact"
+                && let Some(exe) = msg.executable
+                && !exe.is_empty()
+            {
+                executable = Some(exe);
+            } else if msg.reason == "compiler-message"
+                && let Some(rendered) = msg.message.and_then(|m| m.rendered)
+            {
+                eprint!("{rendered}");
+            }
         }
     }
 

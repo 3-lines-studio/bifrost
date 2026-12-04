@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { createBuilder, type Plugin } from "vite";
 
@@ -96,9 +96,46 @@ function bifrostGuard(clientOutDir: string, serverOutDir?: string): Plugin {
   };
 }
 
+function hasUserViteConfig(root: string): boolean {
+  for (const name of ["vite.config.ts", "vite.config.js", "vite.config.mjs", "vite.config.mts", "vite.config.cjs", "vite.config.cts"]) {
+    if (existsSync(path.join(root, name))) return true;
+  }
+  return false;
+}
+
+async function defaultFrameworkPlugins(root: string): Promise<any[]> {
+  let deps: Record<string, string> = {};
+  try {
+    const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
+    deps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
+  } catch {
+    return [];
+  }
+  const plugins: any[] = [];
+  if (deps["@sveltejs/vite-plugin-svelte"]) {
+    const mod = await import("@sveltejs/vite-plugin-svelte");
+    const hasSvelteCfg = existsSync(path.join(root, "svelte.config.js")) || existsSync(path.join(root, "svelte.config.mjs"));
+    plugins.push(mod.svelte(hasSvelteCfg ? undefined : { compilerOptions: { experimental: { async: true } } }));
+  } else if (deps["@vitejs/plugin-react"]) {
+    const mod = await import("@vitejs/plugin-react");
+    plugins.push(mod.default());
+  } else if (deps["@solidjs/vite-plugin"]) {
+    const mod = await import("@solidjs/vite-plugin");
+    plugins.push(mod.default({ ssr: true }));
+  }
+  if (deps["@tailwindcss/vite"]) {
+    const tw = await import("@tailwindcss/vite");
+    plugins.push(tw.default());
+  }
+  return plugins;
+}
+
+const useAutoConfig = !request.configFile && !hasUserViteConfig(request.root);
+const autoPlugins = useAutoConfig ? await defaultFrameworkPlugins(request.root) : [];
+
 const shared = {
   root: request.root,
-  configFile: request.configFile,
+  configFile: useAutoConfig ? false as const : request.configFile,
   base: expectedBase,
   logLevel: "warn" as const,
   resolve: {
@@ -109,7 +146,7 @@ const shared = {
 const builder = await createBuilder({
   ...shared,
   builder: {},
-  plugins: [bifrostRoutes(request.routes ?? []), bifrostGuard(request.client.outDir, request.server?.outDir)],
+  plugins: [...autoPlugins, bifrostRoutes(request.routes ?? []), bifrostGuard(request.client.outDir, request.server?.outDir)],
   environments: {
     client: {
       build: {

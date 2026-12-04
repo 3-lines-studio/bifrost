@@ -5,33 +5,40 @@ use crate::markdown::{MarkdownMatcher, MarkdownRequested, accepts_markdown, html
 use crate::protocol::{
     DEFAULT_MAX_MARKDOWN_BYTES, DocumentAttributes, FileRef, Manifest, RuntimeLimits, SCHEMA,
 };
+#[cfg(feature = "dev")]
+use crate::renderer::ViteDevRenderer;
 use crate::renderer::{
     BunIpcRenderer, QueueCallback, RenderError, RenderOutput, RenderRequest, Renderer,
-    ViteDevRenderer,
 };
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get};
+#[cfg(feature = "dev")]
+use axum::routing::any;
+use axum::routing::get;
 use bytes::Bytes;
 use flate2::Compression;
+use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use http_body::{Body as HttpBody, Frame};
+#[cfg(feature = "dev")]
 use http_body_util::{BodyExt, Full};
-use hyper::body::{Body as HttpBody, Frame};
+#[cfg(feature = "dev")]
 use hyper_util::rt::TokioIo;
 use include_dir::Dir;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::future::Future;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
+#[cfg(feature = "dev")]
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
@@ -84,7 +91,9 @@ struct PreparedVariant {
 #[derive(Clone)]
 struct PreparedArtifact {
     content_type: HeaderValue,
-    identity: PreparedVariant,
+    identity: Option<PreparedVariant>,
+    identity_etag: HeaderValue,
+    lazy_identity: Arc<OnceLock<PreparedVariant>>,
     br: Option<PreparedVariant>,
     gzip: Option<PreparedVariant>,
 }
@@ -96,16 +105,13 @@ impl PreparedArtifact {
         encoded_map: &HashMap<&str, Vec<(&str, &FileRef)>>,
         content_type: &str,
     ) -> Result<Self, Error> {
-        let raw = dir
-            .get_file(&file.path)
-            .ok_or_else(|| Error::new(format!("missing embedded artifact {}", file.path)))?
-            .contents();
-        let identity = PreparedVariant {
-            data: Bytes::from_static(raw),
-            etag: HeaderValue::from_str(&format!("\"{}\"", file.hash))
-                .map_err(|e| Error::new(e.to_string()))?,
+        let identity_etag = HeaderValue::from_str(&format!("\"{}\"", file.hash))
+            .map_err(|e| Error::new(e.to_string()))?;
+        let identity = dir.get_file(&file.path).map(|f| PreparedVariant {
+            data: Bytes::from_static(f.contents()),
+            etag: identity_etag.clone(),
             encoding: None,
-        };
+        });
         let mut br = None;
         let mut gzip = None;
         if let Some(variants) = encoded_map.get(file.path.as_str()) {
@@ -127,10 +133,15 @@ impl PreparedArtifact {
                 }
             }
         }
+        if identity.is_none() && gzip.is_none() {
+            return Err(Error::new(format!("missing embedded artifact {}", file.path)));
+        }
         Ok(Self {
             content_type: HeaderValue::from_str(content_type)
                 .map_err(|e| Error::new(e.to_string()))?,
             identity,
+            identity_etag,
+            lazy_identity: Arc::new(OnceLock::new()),
             br,
             gzip,
         })
@@ -149,7 +160,20 @@ impl PreparedArtifact {
                 return gz;
             }
         }
-        &self.identity
+        if let Some(ref id) = self.identity {
+            return id;
+        }
+        self.lazy_identity.get_or_init(|| {
+            let gz = self.gzip.as_ref().expect("gzip variant present");
+            let mut dec = GzDecoder::new(&gz.data[..]);
+            let mut raw = Vec::new();
+            let _ = dec.read_to_end(&mut raw);
+            PreparedVariant {
+                data: Bytes::from(raw),
+                etag: self.identity_etag.clone(),
+                encoding: None,
+            }
+        })
     }
 }
 
@@ -179,8 +203,10 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
+const MIN_GZIP_BYTES: usize = 1024;
+
 fn gzip_bytes(data: &[u8]) -> Option<Bytes> {
-    let mut encoder = GzEncoder::new(Vec::with_capacity(data.len() / 2), Compression::new(3));
+    let mut encoder = GzEncoder::new(Vec::with_capacity(data.len() / 2), Compression::fast());
     encoder.write_all(data).ok()?;
     let compressed = encoder.finish().ok()?;
     Some(Bytes::from(compressed))
@@ -414,8 +440,9 @@ async fn handle_server_route_inner(
     let is_navigation = state.navigation_view.is_some()
         && req.method() == Method::GET
         && accept_header == NAVIGATION_MEDIA_TYPE;
-    let is_markdown =
-        req.extensions().get::<MarkdownRequested>().is_some() || accepts_markdown(accept_header);
+    let is_markdown = cfg!(feature = "markdown")
+        && (req.extensions().get::<MarkdownRequested>().is_some()
+            || accepts_markdown(accept_header));
 
     let loaded = match &state.loader {
         Some(loader) => {
@@ -788,10 +815,10 @@ fn build_encoded_response(
     payload: Bytes,
     want_gzip: bool,
 ) -> Response {
-    let (body, gzipped) = if want_gzip {
+    let (body, gzipped) = if want_gzip && payload.len() >= MIN_GZIP_BYTES {
         match gzip_bytes(&payload) {
-            Some(gz) => (gz, true),
-            None => (payload, false),
+            Some(gz) if gz.len() < payload.len() => (gz, true),
+            _ => (payload, false),
         }
     } else {
         (payload, false)
@@ -820,6 +847,7 @@ fn build_encoded_response(
     builder.body(Body::from(body)).unwrap()
 }
 
+#[cfg(feature = "dev")]
 struct DevStaticRouteState {
     renderer: Arc<dyn Renderer>,
     entry: String,
@@ -827,6 +855,7 @@ struct DevStaticRouteState {
     pages: HashMap<String, (Vec<u8>, DocumentAttributes)>,
 }
 
+#[cfg(feature = "dev")]
 async fn handle_dev_static_route(
     State(state): State<Arc<DevStaticRouteState>>,
     req: Request,
@@ -871,6 +900,7 @@ async fn handle_dev_static_route(
     }
 }
 
+#[cfg(feature = "dev")]
 fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
     headers
         .get(header::UPGRADE)
@@ -879,6 +909,7 @@ fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(feature = "dev")]
 async fn handle_dev_proxy(State(vite_port): State<u16>, req: Request) -> Response {
     let path_and_query = req
         .uri()
@@ -951,6 +982,7 @@ async fn handle_dev_proxy(State(vite_port): State<u16>, req: Request) -> Respons
 
 /// Proxies WebSocket upgrade requests (used by Vite HMR) bidirectionally over
 /// HTTP/1.1 upgrades without requiring an extra WebSocket crate.
+#[cfg(feature = "dev")]
 async fn handle_dev_ws_proxy(
     vite_port: u16,
     path_and_query: String,
@@ -1079,13 +1111,25 @@ pub fn verify_manifest_hashes(assets: &Dir<'_>, manifest: &Manifest) -> Result<(
             }
         }
     }
+    let gzipped_paths: std::collections::HashSet<&str> = manifest
+        .encoded
+        .iter()
+        .filter(|e| e.encoding == "gzip")
+        .map(|e| e.path.as_str())
+        .collect();
     for route in &manifest.routes {
         for doc in &route.documents {
-            verify_file_ref(assets, &doc.file)?;
+            if assets.get_file(&doc.file.path).is_some()
+                || !gzipped_paths.contains(doc.file.path.as_str())
+            {
+                verify_file_ref(assets, &doc.file)?;
+            }
         }
     }
     for f in &manifest.client_files {
-        verify_file_ref(assets, f)?;
+        if assets.get_file(&f.path).is_some() || !gzipped_paths.contains(f.path.as_str()) {
+            verify_file_ref(assets, f)?;
+        }
     }
     for p in &manifest.public {
         verify_file_ref(assets, &p.file)?;
@@ -1142,6 +1186,45 @@ fn prune_stale_runtime_caches(base: &Path, keep_name: &str) {
     }
 }
 
+fn mime_for_path(path: &str) -> &'static str {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    match ext.to_ascii_lowercase().as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" | "cjs" => "text/javascript; charset=utf-8",
+        "json" | "map" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "eot" => "application/vnd.ms-fontobject",
+        "wasm" => "application/wasm",
+        "xml" => "application/xml",
+        "txt" => "text/plain; charset=utf-8",
+        "md" => "text/markdown; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "pdf" => "application/pdf",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "ogg" => "audio/ogg",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "webmanifest" => "application/manifest+json",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
 fn entry_files_for_framework(framework: &str, view_id: &str) -> (String, String) {
     match framework {
         "svelte" => (
@@ -1172,11 +1255,19 @@ pub async fn compile_runtime(
         .ok()
         .filter(|v| !v.is_empty());
 
-    let manifest_bytes: Vec<u8> = if let Some(f) = assets.get_file("manifest.json") {
+    let manifest_bytes: Vec<u8> = if let Some(ref dev) = dev_dir {
+        let dev_manifest = Path::new(dev).join("manifest.json");
+        if dev_manifest.is_file() {
+            std::fs::read(&dev_manifest)
+                .map_err(|e| Error::new(format!("read dev manifest.json: {e}")))?
+        } else if let Some(f) = assets.get_file("manifest.json") {
+            f.contents().to_vec()
+        } else {
+            std::fs::read(".bifrost/manifest.json")
+                .map_err(|e| Error::new(format!("read dev manifest.json: {e}")))?
+        }
+    } else if let Some(f) = assets.get_file("manifest.json") {
         f.contents().to_vec()
-    } else if dev_dir.is_some() {
-        std::fs::read(".bifrost/manifest.json")
-            .map_err(|e| Error::new(format!("read dev manifest.json: {e}")))?
     } else {
         return Err(Error::new(
             "missing embedded manifest.json; run `bifrost build` first",
@@ -1197,7 +1288,9 @@ pub async fn compile_runtime(
         )));
     }
 
-    if dev_dir.is_none() {
+    if dev_dir.is_none()
+        && std::env::var("BIFROST_VERIFY_ASSETS").ok().as_deref() == Some("1")
+    {
         verify_manifest_hashes(assets, &manifest)?;
     }
 
@@ -1205,15 +1298,28 @@ pub async fn compile_runtime(
     let renderer: Option<Arc<dyn Renderer>> = if let Some(custom) = custom_renderer {
         Some(custom)
     } else if dev_dir.is_some() {
-        let socket = std::env::var("BIFROST_VITE_SOCKET")
-            .map_err(|_| Error::new("BIFROST_VITE_SOCKET is required in dev mode"))?;
-        let r = ViteDevRenderer::attach(socket).await.map_err(Error::new)?;
-        Some(Arc::new(r))
+        #[cfg(feature = "dev")]
+        {
+            let socket = std::env::var("BIFROST_VITE_SOCKET")
+                .map_err(|_| Error::new("BIFROST_VITE_SOCKET is required in dev mode"))?;
+            let r = ViteDevRenderer::attach(socket).await.map_err(Error::new)?;
+            Some(Arc::new(r))
+        }
+        #[cfg(not(feature = "dev"))]
+        {
+            return Err(Error::new(
+                "dev mode requires the `bifrost/dev` feature (run via `bifrost dev`)",
+            ));
+        }
     } else if let Some(ref rt_file) = manifest.runtime {
         let cache_key = &manifest.build_id[..manifest.build_id.len().min(16)];
         let cache_name = format!("bifrost-rs-cache-{cache_key}");
         let dir = std::env::temp_dir().join(&cache_name);
-        prune_stale_runtime_caches(&std::env::temp_dir(), &cache_name);
+        let prune_base = std::env::temp_dir();
+        let prune_keep = cache_name.clone();
+        tokio::task::spawn_blocking(move || {
+            prune_stale_runtime_caches(&prune_base, &prune_keep);
+        });
         if let Some(rt) = assets.get_dir("runtime") {
             extract_dir(rt, &dir)?;
         }
@@ -1334,8 +1440,10 @@ pub async fn compile_runtime(
             let entry = view
                 .server
                 .as_ref()
-                .and_then(|s| runtime_dir.as_ref().map(|d| d.join(&s.entry.path)))
-                .map(|p| p.to_string_lossy().into_owned())
+                .map(|s| match runtime_dir.as_ref() {
+                    Some(d) => d.join(&s.entry.path).to_string_lossy().into_owned(),
+                    None => s.entry.path.clone(),
+                })
                 .unwrap_or_default();
             (shell, entry)
         };
@@ -1380,26 +1488,35 @@ pub async fn compile_runtime(
                     non_server_exact.push(doc.path.clone());
                 }
                 if dev_dir.is_some() {
-                    let r = renderer.clone().ok_or_else(|| {
-                        Error::new(format!("static dev route {} has no renderer", decl.pattern))
-                    })?;
-                    let mut pages = HashMap::with_capacity(built.documents.len());
-                    for doc in &built.documents {
-                        let props = doc
-                            .props
-                            .as_ref()
-                            .map(|raw| raw.get().as_bytes().to_vec())
-                            .unwrap_or_else(|| b"{}".to_vec());
-                        pages.insert(doc.path.clone(), (props, doc.document.clone()));
+                    #[cfg(feature = "dev")]
+                    {
+                        let r = renderer.clone().ok_or_else(|| {
+                            Error::new(format!("static dev route {} has no renderer", decl.pattern))
+                        })?;
+                        let mut pages = HashMap::with_capacity(built.documents.len());
+                        for doc in &built.documents {
+                            let props = doc
+                                .props
+                                .as_ref()
+                                .map(|raw| raw.get().as_bytes().to_vec())
+                                .unwrap_or_else(|| b"{}".to_vec());
+                            pages.insert(doc.path.clone(), (props, doc.document.clone()));
+                        }
+                        let state = Arc::new(DevStaticRouteState {
+                            renderer: r,
+                            entry: server_entry,
+                            shell,
+                            pages,
+                        });
+                        router =
+                            router.route(&route_pat, get(handle_dev_static_route).with_state(state));
                     }
-                    let state = Arc::new(DevStaticRouteState {
-                        renderer: r,
-                        entry: server_entry,
-                        shell,
-                        pages,
-                    });
-                    router =
-                        router.route(&route_pat, get(handle_dev_static_route).with_state(state));
+                    #[cfg(not(feature = "dev"))]
+                    {
+                        return Err(Error::new(
+                            "dev mode requires the `bifrost/dev` feature (run via `bifrost dev`)",
+                        ));
+                    }
                 } else {
                     let mut docs: HashMap<String, PreparedArtifact> =
                         HashMap::with_capacity(built.documents.len());
@@ -1462,11 +1579,8 @@ pub async fn compile_runtime(
         let mut client_assets: HashMap<String, PreparedArtifact> =
             HashMap::with_capacity(manifest.client_files.len());
         for file in &manifest.client_files {
-            let mime = mime_guess::from_path(&file.path)
-                .first_or_octet_stream()
-                .essence_str()
-                .to_string();
-            let art = PreparedArtifact::from_dir(assets, file, &encoded_map, &mime)?;
+            let mime = mime_for_path(&file.path);
+            let art = PreparedArtifact::from_dir(assets, file, &encoded_map, mime)?;
             client_assets.insert(file.path.clone(), art);
         }
         let client_assets = Arc::new(client_assets);
@@ -1496,15 +1610,12 @@ pub async fn compile_runtime(
         // Serve public/ files
         for pub_asset in &manifest.public {
             non_server_exact.push(pub_asset.url.clone());
-            let mime = mime_guess::from_path(&pub_asset.file.path)
-                .first_or_octet_stream()
-                .essence_str()
-                .to_string();
+            let mime = mime_for_path(&pub_asset.file.path);
             let art = Arc::new(PreparedArtifact::from_dir(
                 assets,
                 &pub_asset.file,
                 &encoded_map,
-                &mime,
+                mime,
             )?);
             let pub_hooks = hooks.clone();
             router = router.route(
@@ -1519,17 +1630,26 @@ pub async fn compile_runtime(
             );
         }
     } else {
-        // Dev proxy to Vite at /_bifrost/dev/ and /_bifrost/dev/{*path} (HTTP + WS HMR)
-        let vite_port: u16 = std::env::var("BIFROST_VITE_PORT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .ok_or_else(|| Error::new("invalid or missing BIFROST_VITE_PORT"))?;
-        router = router
-            .route(DEV_PREFIX, any(handle_dev_proxy).with_state(vite_port))
-            .route(
-                &format!("{DEV_PREFIX}{{*path}}"),
-                any(handle_dev_proxy).with_state(vite_port),
-            );
+        #[cfg(feature = "dev")]
+        {
+            // Dev proxy to Vite at /_bifrost/dev/ and /_bifrost/dev/{*path} (HTTP + WS HMR)
+            let vite_port: u16 = std::env::var("BIFROST_VITE_PORT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| Error::new("invalid or missing BIFROST_VITE_PORT"))?;
+            router = router
+                .route(DEV_PREFIX, any(handle_dev_proxy).with_state(vite_port))
+                .route(
+                    &format!("{DEV_PREFIX}{{*path}}"),
+                    any(handle_dev_proxy).with_state(vite_port),
+                );
+        }
+        #[cfg(not(feature = "dev"))]
+        {
+            return Err(Error::new(
+                "dev mode requires the `bifrost/dev` feature (run via `bifrost dev`)",
+            ));
+        }
     }
 
     // Health check: GET /_bifrost/ready

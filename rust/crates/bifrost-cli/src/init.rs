@@ -127,13 +127,11 @@ fn rust_app_router_scaffold(crate_name: &str, framework: Framework) -> BTreeMap<
     match framework {
         Framework::Svelte => {}
         Framework::React => {
-            files.remove("svelte.config.js");
             files.remove("app/layout.svelte");
             files.remove("app/page.svelte");
             files.remove("app/about/page.svelte");
             files.remove("app/not-found.svelte");
             files.insert("package.json".into(), REACT_SCAFFOLD_PACKAGE.into());
-            files.insert("vite.config.ts".into(), REACT_SCAFFOLD_VITE.into());
             files.insert("app/layout.tsx".into(), REACT_SCAFFOLD_LAYOUT.into());
             files.insert("app/page.tsx".into(), REACT_SCAFFOLD_PAGE.into());
             files.insert(
@@ -146,13 +144,11 @@ fn rust_app_router_scaffold(crate_name: &str, framework: Framework) -> BTreeMap<
             );
         }
         Framework::Solid => {
-            files.remove("svelte.config.js");
             files.remove("app/layout.svelte");
             files.remove("app/page.svelte");
             files.remove("app/about/page.svelte");
             files.remove("app/not-found.svelte");
             files.insert("package.json".into(), SOLID_SCAFFOLD_PACKAGE.into());
-            files.insert("vite.config.ts".into(), SOLID_SCAFFOLD_VITE.into());
             files.insert("app/layout.tsx".into(), SOLID_SCAFFOLD_LAYOUT.into());
             files.insert("app/page.tsx".into(), SOLID_SCAFFOLD_PAGE.into());
             files.insert(
@@ -173,7 +169,7 @@ fn rust_svelte_app_router_scaffold(crate_name: &str) -> BTreeMap<String, String>
     files.insert(
         "Cargo.toml".into(),
         format!(
-            "[workspace]\n\n[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\naxum = \"0.8\"\nbifrost = {{ git = \"https://github.com/3-lines-studio/bifrost\", package = \"bifrost\" }}\ninclude_dir = \"0.7\"\nserde = {{ version = \"1\", features = [\"derive\"] }}\nserde_json = \"1\"\ntokio = {{ version = \"1\", features = [\"macros\", \"rt-multi-thread\"] }}\n"
+            "[workspace]\n\n[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nbifrost = {{ git = \"https://github.com/3-lines-studio/bifrost\", package = \"bifrost\" }}\nserde = {{ version = \"1\", features = [\"derive\"] }}\n\n[profile.release]\nopt-level = 3\nlto = \"thin\"\ncodegen-units = 1\nstrip = true\npanic = \"abort\"\n"
         ),
     );
     files.insert(
@@ -204,36 +200,25 @@ fn rust_svelte_app_router_scaffold(crate_name: &str) -> BTreeMap<String, String>
         "include!(\"../.bifrost/app/app_router.rs\");\n".into(),
     );
     files.insert("package.json".into(), SVELTE_SCAFFOLD_PACKAGE.into());
-    files.insert("vite.config.ts".into(), SVELTE_SCAFFOLD_VITE.into());
-    files.insert("svelte.config.js".into(), SVELTE_SCAFFOLD_CONFIG.into());
     files.insert("app/style.css".into(), "@import \"tailwindcss\";\n".into());
     files.insert("app/layout.svelte".into(), SVELTE_SCAFFOLD_LAYOUT.into());
     files.insert("app/page.svelte".into(), SVELTE_SCAFFOLD_PAGE.into());
     files.insert(
         "app/page.rs".into(),
-        r#"use axum::extract::{Query, Request};
-use axum::RequestExt;
-use bifrost::{Document, LoaderError, PageData};
-use serde::Serialize;
-use std::collections::HashMap;
+        r#"use bifrost::prelude::*;
 
 #[derive(Serialize)]
 pub struct HomeProps {
     pub name: String,
 }
 
-pub async fn load(mut req: Request) -> Result<PageData<HomeProps>, LoaderError> {
-    let Query(query) = req
-        .extract_parts::<Query<HashMap<String, String>>>()
-        .await
-        .unwrap_or(Query(HashMap::new()));
-    let name = query.get("name").cloned().unwrap_or_default();
-    Ok(PageData::new(HomeProps { name }).document(Document {
-        lang: "en".into(),
-        class: "theme-dark".into(),
-        dir: "ltr".into(),
-        ..Default::default()
-    }))
+pub async fn load(ctx: Ctx) -> LoaderResult<PageData<HomeProps>> {
+    let name = ctx.query("name").unwrap_or_default().to_string();
+    Ok(Document::default()
+        .lang("en")
+        .class("theme-dark")
+        .dir("ltr")
+        .into_page(HomeProps { name }))
 }
 "#
         .into(),
@@ -266,10 +251,10 @@ pub async fn load(mut req: Request) -> Result<PageData<HomeProps>, LoaderError> 
     );
     files.insert(
         "app/api/health/route.rs".into(),
-        r#"use axum::Json;
+        r#"use bifrost::prelude::*;
 
-pub async fn get() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true, "runtime": "rust" }))
+pub async fn get() -> Json<Value> {
+    Json(json!({ "ok": true, "runtime": "rust" }))
 }
 "#
         .into(),
@@ -286,7 +271,7 @@ fn rust_svelte_classic_scaffold(crate_name: &str) -> BTreeMap<String, String> {
     files.insert(
         "Cargo.toml".into(),
         format!(
-            "[workspace]\n\n[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\naxum = \"0.8\"\nbifrost = {{ git = \"https://github.com/3-lines-studio/bifrost\", package = \"bifrost\" }}\ninclude_dir = \"0.7\"\nserde = {{ version = \"1\", features = [\"derive\"] }}\nserde_json = \"1\"\ntokio = {{ version = \"1\", features = [\"macros\", \"rt-multi-thread\"] }}\n"
+            "[workspace]\n\n[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\naxum = \"0.8\"\nbifrost = {{ git = \"https://github.com/3-lines-studio/bifrost\", package = \"bifrost\" }}\ninclude_dir = \"0.7\"\nserde = {{ version = \"1\", features = [\"derive\"] }}\nserde_json = \"1\"\ntokio = {{ version = \"1\", features = [\"macros\", \"rt-multi-thread\"] }}\n\n[profile.release]\nopt-level = 3\nlto = \"thin\"\ncodegen-units = 1\nstrip = true\npanic = \"abort\"\n"
         ),
     );
     files.insert(
@@ -501,13 +486,6 @@ const REACT_SCAFFOLD_PACKAGE: &str = r#"{
 }
 "#;
 
-const REACT_SCAFFOLD_VITE: &str = r#"import { defineConfig } from 'vite';
-import react from '@vitejs/plugin-react';
-import tailwindcss from '@tailwindcss/vite';
-
-export default defineConfig({ plugins: [react(), tailwindcss()] });
-"#;
-
 const REACT_SCAFFOLD_LAYOUT: &str = r#"import type { ReactNode } from "react";
 import "./style.css";
 
@@ -553,13 +531,6 @@ const SOLID_SCAFFOLD_PACKAGE: &str = r#"{
     "vite": "8.2.1"
   }
 }
-"#;
-
-const SOLID_SCAFFOLD_VITE: &str = r#"import { defineConfig } from "vite";
-import solid from "@solidjs/vite-plugin";
-import tailwindcss from "@tailwindcss/vite";
-
-export default defineConfig({ plugins: [solid({ ssr: true }), tailwindcss()] });
 "#;
 
 const SOLID_SCAFFOLD_LAYOUT: &str = r#"import type { JSX } from "solid-js";

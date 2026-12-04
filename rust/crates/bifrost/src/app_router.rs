@@ -1,12 +1,12 @@
 //! Runtime helpers used by generated Rust App Router entrypoints (`.bifrost/app/app_router.rs`).
 
+use crate::ctx::IntoPageData;
 use crate::dochtml::Document;
 use crate::error::{Error, LoaderError};
 use crate::protocol::DocumentAttributes;
 use crate::runtime::LoadedPage;
-use crate::{PageData, StaticPage};
+use crate::StaticPage;
 use axum::http::{HeaderMap, StatusCode};
-use serde::Serialize;
 use std::collections::HashMap;
 
 /// Parses a URL query string into the App Router `searchParams` JSON shape
@@ -41,7 +41,7 @@ pub fn parse_search_params(raw_query: Option<&str>) -> HashMap<String, serde_jso
         .collect()
 }
 
-fn percent_decode(input: &str) -> String {
+pub(crate) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -146,16 +146,17 @@ pub fn enrich_props_json(
 
 /// Enriches App Router page loader results with `params`, `searchParams`, `pathname`,
 /// and maps `404` / loader errors to `not-found.svelte` / `error.svelte` boundaries.
-pub fn request_page<T: Serialize>(
+pub fn request_page<P: IntoPageData>(
     pathname: &str,
     raw_query: Option<&str>,
     params: &[(&str, serde_json::Value)],
-    result: Result<PageData<T>, LoaderError>,
+    result: Result<P, LoaderError>,
     has_not_found: bool,
     error_fallbacks: usize,
 ) -> Result<LoadedPage, LoaderError> {
     match result {
-        Ok(page) => {
+        Ok(raw) => {
+            let page = raw.into_page_data();
             let base = serde_json::to_vec(&page.props)
                 .map_err(|e| LoaderError::internal(format!("encode page props: {e}")))?;
             let props_json = enrich_props_json(&base, params, raw_query, pathname)
@@ -224,11 +225,11 @@ impl PageAccumulator {
         }
     }
 
-    pub fn merge<T: Serialize>(
+    pub fn merge<P: IntoPageData>(
         &mut self,
-        result: Result<PageData<T>, LoaderError>,
+        result: Result<P, LoaderError>,
     ) -> Result<(), LoaderError> {
-        let page = result?;
+        let page = result?.into_page_data();
         let val = serde_json::to_value(&page.props)
             .map_err(|e| LoaderError::internal(format!("encode page props: {e}")))?;
         match val {
@@ -416,22 +417,19 @@ pub fn enrich_static_pages(pages: Vec<StaticPage>) -> Result<Vec<StaticPage>, Er
 /// and catch-all segments (`/docs/{slug...}`).
 pub fn matches_scope(path: &str, scope_pattern: &str) -> bool {
     let trimmed_scope = scope_pattern.strip_suffix("{$}").unwrap_or(scope_pattern);
-    let scope_segs: Vec<&str> = trimmed_scope.split('/').filter(|s| !s.is_empty()).collect();
-    if scope_segs.is_empty() {
-        return true;
-    }
-    let path_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    for (i, seg) in scope_segs.iter().enumerate() {
+    let scope_iter = trimmed_scope.split('/').filter(|s| !s.is_empty());
+    let mut path_iter = path.split('/').filter(|s| !s.is_empty());
+    for seg in scope_iter {
         if seg.starts_with('{') && seg.ends_with("...}") {
-            return i < path_segs.len();
+            return path_iter.next().is_some();
         }
-        let Some(actual) = path_segs.get(i) else {
+        let Some(actual) = path_iter.next() else {
             return false;
         };
         if seg.starts_with('{') && seg.ends_with('}') {
             continue;
         }
-        if *actual != *seg {
+        if actual != seg {
             return false;
         }
     }
@@ -441,6 +439,7 @@ pub fn matches_scope(path: &str, scope_pattern: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PageData;
 
     #[test]
     fn matches_scope_handles_static_dynamic_and_catch_all() {

@@ -48,27 +48,16 @@ app/
 
 ```rust
 // app/page.rs
-use axum::extract::{Query, Request};
-use axum::RequestExt;
-use bifrost::{Document, LoaderError, PageData};
-use serde::Serialize;
-use std::collections::HashMap;
+use bifrost::prelude::*;
 
 #[derive(Serialize)]
 pub struct HomeProps {
     pub name: String,
 }
 
-pub async fn load(mut req: Request) -> Result<PageData<HomeProps>, LoaderError> {
-    let Query(query) = req
-        .extract_parts::<Query<HashMap<String, String>>>()
-        .await
-        .unwrap_or(Query(HashMap::new()));
-    let name = query.get("name").cloned().unwrap_or_default();
-    Ok(PageData::new(HomeProps { name }).document(Document {
-        lang: "en".into(),
-        ..Default::default()
-    }))
+pub async fn load(ctx: Ctx) -> LoaderResult<HomeProps> {
+    let name = ctx.query("name").unwrap_or("World").to_string();
+    Ok(HomeProps { name })
 }
 ```
 
@@ -90,20 +79,21 @@ pub async fn load(mut req: Request) -> Result<PageData<HomeProps>, LoaderError> 
 File reference:
 
 - `app/layout.svelte` (or `layout.tsx`) — shared nested layouts (state preserved across client navigations via `virtual:bifrost/navigation`)
-- `app/**/layout.rs` — optional Rust layout loader (`pub async fn load(req: Request) -> Result<PageData<T>, LoaderError>`), whose props merge down into every server-rendered page below it
+- `app/**/layout.rs` — optional Rust layout loader (`pub async fn load(ctx: Ctx) -> LoaderResult<T>` or `Request`), whose props merge down into every server-rendered page below it
 - `app/**/page.svelte` (or `page.tsx`) — route view (`<svelte:head>`, `export const metadata`, or `export function generateMetadata(props)`)
 - `app/**/page.rs` — optional Rust loader / static generator / mode / cache:
-  - `pub async fn load(req: axum::extract::Request) -> Result<bifrost::PageData<T>, bifrost::LoaderError>`
+  - `pub (async) fn load(ctx: Ctx) -> LoaderResult<T>` (or `PageData<T>`, or `axum::extract::Request`)
   - `pub async fn static_pages() -> Result<Vec<bifrost::StaticPage>, bifrost::Error>`
   - `pub const MODE: &str = "static" | "client" | "server";`
   - `pub const CACHE: &str = "public, s-maxage=60";` or `pub fn cache(req: &axum::extract::Request) -> Option<String>`
 - `app/**/route.rs` — Axum API handlers (`pub async fn get|post|put|patch|delete|head|options`)
 - `app/**/middleware.rs` — directory-scoped Axum middleware (`pub async fn middleware(req: Request, next: Next) -> Response`), supporting static, dynamic (`slug_/`), and catch-all (`slug__/`) subtrees
-- `app/server.rs` — optional root hooks: `pub fn configure_builder(builder: bifrost::Builder) -> bifrost::Builder` (hooks, `AppPlugin`s, limits, custom renderer), `pub fn configure(router: axum::Router) -> axum::Router`, and/or `pub async fn serve(router: axum::Router) -> Result<(), Box<dyn std::error::Error>>`
+- `app/server.rs` — optional root hooks: `pub (async) fn state() -> AppState` (accessible via `ctx.state::<crate::server::AppState>()` and `Extension<AppState>`), `pub fn configure_builder(builder: bifrost::Builder) -> bifrost::Builder` (hooks, `AppPlugin`s, limits, custom renderer such as optional `bifrost::QuickJsRenderer`), `pub fn configure(router: axum::Router) -> axum::Router`, and/or `pub async fn serve(router: axum::Router) -> Result<(), Box<dyn std::error::Error>>`
+- `vite.config.ts` and `svelte.config.js` are optional: when absent, Bifrost auto-configures Svelte/React/Solid + Tailwind from `package.json`.
 - `commands/mod.rs` (or `commands.rs` / `src/commands.rs`) — optional one-off CLI subcommands (`pub async fn run(args: &[String]) -> Result<bool, Box<dyn std::error::Error>>` or sync `pub fn run`) executed before starting Bun or the HTTP server
 - `app/**/not-found.svelte` & `app/**/error.svelte` — 404 and error boundaries
 - Dynamic segments use `slug_/` (`/{slug}`), catch-all segments use `slug__/` (`/{slug...}`), route groups use `group~/`, and private folders use `_name/`, matching Bifrost Go.
-- `bifrost build`, `dev`, and `routes` emit `.bifrost/types.d.ts` with typed route params and `PageProps` derived from your `page.rs` / `layout.rs` structs.
+- `bifrost build`, `dev`, and `routes` statically extract `pub struct ...Props` into `bifrost.d.ts` (without requiring `#[derive(TS)]`) alongside `.bifrost/types.d.ts` route params.
 
 See [examples/svelte-app-router](examples/svelte-app-router/src/main.rs) for a complete App Router project.
 

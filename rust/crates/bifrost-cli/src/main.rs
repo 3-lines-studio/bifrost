@@ -234,6 +234,9 @@ async fn run_build(args: &[String]) -> Result<(), String> {
             prepare_rust_app_router(&project_root, r_root, render_concurrency, render_queue)?;
         build_opts.output = Some(prepared.output.clone());
         build_opts.route_params = prepared.route_params.clone();
+        build_opts.precomputed_describe = prepared.static_describe.clone();
+        build_opts.precomputed_generate = prepared.static_generate.clone();
+        build_opts.precomputed_props_ts = prepared.static_props_ts.clone();
         builder::build(&build_opts, |desc| {
             print_route_table(desc, &prepared.rows);
             if desc.spec.routes.iter().any(|r| r.kind == "server") {
@@ -242,12 +245,16 @@ async fn run_build(args: &[String]) -> Result<(), String> {
         })
         .await?;
         let build_exe = export_dir.is_none() || oci_output.is_some() || bin_out.is_some();
+        let scratch_oci = oci_output.is_some()
+            && (oci_base.trim() == "scratch"
+                || (!(has_server_routes && effective_host_bun) && oci_base.trim().is_empty()));
         if oci_output.is_some() || (build_exe && !target_os.is_empty()) {
             Some(cargo_build_binary_for_target(
                 &project_root,
                 true,
                 &target_os,
                 &target_arch,
+                scratch_oci,
             )?)
         } else if build_exe {
             Some(cargo_build_binary(&project_root, true)?)
@@ -262,12 +269,16 @@ async fn run_build(args: &[String]) -> Result<(), String> {
             }
         })
         .await?;
+        let scratch_oci = oci_output.is_some()
+            && (oci_base.trim() == "scratch"
+                || (!(has_server_routes && effective_host_bun) && oci_base.trim().is_empty()));
         if oci_output.is_some() || (bin_out.is_some() && !target_os.is_empty()) {
             Some(cargo_build_binary_for_target(
                 &project_root,
                 true,
                 &target_os,
                 &target_arch,
+                scratch_oci,
             )?)
         } else if bin_out.is_some() {
             Some(cargo_build_binary(&project_root, true)?)
@@ -479,6 +490,7 @@ fn run_routes(args: &[String]) -> Result<(), String> {
     let extra = if let Some(r_root) = is_rust_app_router(&project_root) {
         let prepared = prepare_rust_app_router(&project_root, &r_root, 0, 0)?;
         opts.output = Some(prepared.output);
+        opts.precomputed_describe = Some(prepared.routes_describe);
         prepared.rows
     } else {
         Vec::new()
@@ -666,6 +678,52 @@ mod tests {
         .unwrap();
         let err = prepare_rust_app_router(&tmp, &app, 0, 0).unwrap_err();
         assert!(err.contains("exports both CACHE and cache()"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn prepare_rust_app_router_wires_ctx_loaders_and_static_fast_path() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bifrost-cli-codegen-test-{}-3",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let app = tmp.join("app");
+        std::fs::create_dir_all(app.join("about")).unwrap();
+        std::fs::write(
+            tmp.join("package.json"),
+            r#"{"dependencies":{"svelte":"^5.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(app.join("page.svelte"), "<main>Home</main>\n").unwrap();
+        std::fs::write(
+            app.join("page.rs"),
+            "use bifrost::prelude::*;\n#[derive(Serialize)]\npub struct Props { pub name: String }\npub fn load(ctx: Ctx) -> LoaderResult<Props> { Ok(Props { name: ctx.query(\"name\").unwrap_or_default().into() }) }\n",
+        )
+        .unwrap();
+        std::fs::write(app.join("about/page.svelte"), "<main>About</main>\n").unwrap();
+        std::fs::write(app.join("about/page.rs"), "pub const MODE: &str = \"static\";\n")
+            .unwrap();
+
+        let prepared = prepare_rust_app_router(&tmp, &app, 0, 0).unwrap();
+        assert!(
+            prepared.static_describe.is_some(),
+            "simple app router should precompute describe without debug cargo build"
+        );
+        let generated_pages = prepared
+            .static_generate
+            .as_ref()
+            .expect("simple static route should precompute generate");
+        assert_eq!(generated_pages.pages.len(), 1);
+        assert_eq!(generated_pages.pages[0].path, "/about");
+
+        let generated = std::fs::read_to_string(tmp.join(".bifrost/app/app_router.rs")).unwrap();
+        assert!(generated.contains("bifrost::run(async {"));
+        assert!(generated.contains("use bifrost::include_dir;"));
+        assert!(generated.contains("let page_ctx = bifrost::Ctx::from_request(&req, extracted_params);"));
+        assert!(generated.contains("__bifrost_page_1::load(page_ctx);"));
+        assert!(!generated.contains("__bifrost_page_1::load(page_ctx).await"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -1,6 +1,7 @@
 use crate::error::Error;
 use crate::protocol::{AssetSet, DocumentAttributes};
 use bytes::{BufMut, Bytes, BytesMut};
+use std::borrow::Cow;
 
 pub const ASSET_PREFIX: &str = "/_bifrost/";
 pub const DEV_PREFIX: &str = "/_bifrost/dev/";
@@ -146,7 +147,10 @@ impl Shell {
     }
 
     pub fn with_navigation(mut self, build_id: impl Into<String>) -> Self {
-        self.navigation_build = Some(build_id.into());
+        let raw = build_id.into();
+        let mut esc = String::with_capacity(raw.len());
+        push_escaped(&mut esc, &raw);
+        self.navigation_build = Some(esc);
         self
     }
 
@@ -176,15 +180,15 @@ impl Shell {
 
         let mut buf = BytesMut::with_capacity(open.len() + head.len() + after.len() + 160);
         buf.put_slice(open.as_bytes());
-        if let Some(ref build_id) = self.navigation_build {
-            let mut esc_build = String::with_capacity(build_id.len());
-            push_escaped(&mut esc_build, build_id);
-            let mut esc_class = String::with_capacity(doc.class.len());
-            push_escaped(&mut esc_class, &doc.class);
+        if let Some(ref esc_build) = self.navigation_build {
             buf.put_slice(b"<meta name=\"bifrost-build\" content=\"");
             buf.put_slice(esc_build.as_bytes());
             buf.put_slice(b"\" data-document-class=\"");
-            buf.put_slice(esc_class.as_bytes());
+            if !doc.class.is_empty() {
+                let mut esc_class = String::with_capacity(doc.class.len());
+                push_escaped(&mut esc_class, &doc.class);
+                buf.put_slice(esc_class.as_bytes());
+            }
             buf.put_slice(b"\"><meta name=\"bifrost-head-start\">");
         }
         buf.put_slice(head);
@@ -259,15 +263,15 @@ impl Shell {
             + 192;
         let mut buf = BytesMut::with_capacity(total);
         buf.put_slice(open.as_bytes());
-        if let Some(ref build_id) = self.navigation_build {
-            let mut esc_build = String::with_capacity(build_id.len());
-            push_escaped(&mut esc_build, build_id);
-            let mut esc_class = String::with_capacity(doc.class.len());
-            push_escaped(&mut esc_class, &doc.class);
+        if let Some(ref esc_build) = self.navigation_build {
             buf.put_slice(b"<meta name=\"bifrost-build\" content=\"");
             buf.put_slice(esc_build.as_bytes());
             buf.put_slice(b"\" data-document-class=\"");
-            buf.put_slice(esc_class.as_bytes());
+            if !doc.class.is_empty() {
+                let mut esc_class = String::with_capacity(doc.class.len());
+                push_escaped(&mut esc_class, &doc.class);
+                buf.put_slice(esc_class.as_bytes());
+            }
             buf.put_slice(b"\"><meta name=\"bifrost-head-start\">");
         }
         buf.put_slice(head);
@@ -377,13 +381,13 @@ fn push_escaped(dst: &mut String, s: &str) {
 }
 
 /// Escapes `<`, U+2028, and U+2029 so JSON can be safely embedded inside `<script>`.
-pub fn escape_script_json(raw: &[u8]) -> Vec<u8> {
+pub fn escape_script_json(raw: &[u8]) -> Cow<'_, [u8]> {
     if !raw.contains(&b'<')
         && !raw
             .windows(3)
             .any(|w| w == [0xe2, 0x80, 0xa8] || w == [0xe2, 0x80, 0xa9])
     {
-        return raw.to_vec();
+        return Cow::Borrowed(raw);
     }
     let mut out = Vec::with_capacity(raw.len() + 16);
     let mut i = 0;
@@ -402,5 +406,5 @@ pub fn escape_script_json(raw: &[u8]) -> Vec<u8> {
             i += 1;
         }
     }
-    out
+    Cow::Owned(out)
 }

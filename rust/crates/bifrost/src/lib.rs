@@ -11,31 +11,56 @@
 //! targeted by the App Router code generator and advanced custom embeddings.
 
 pub mod app_router;
+pub mod ctx;
 pub mod dochtml;
 pub mod error;
 pub mod hooks;
 pub mod markdown;
 pub mod phase;
 pub mod protocol;
+#[cfg(feature = "quickjs")]
+pub mod quickjs;
 pub mod renderer;
 pub mod runtime;
 pub mod serve;
 pub mod typegen;
 
+pub use axum;
+pub use ctx::{Ctx, IntoPageData, LoaderResult, prelude};
 pub use dochtml::Document;
 pub use error::{Error, LoaderError};
 pub use hooks::{
     AppPlugin, AppRegistry, AssetHeaderHook, ErrorHandler, Hooks, LoadEvent, LoadHook, QueueEvent,
     QueueHook, RenderEvent, RenderHook, ResponseEvent, ResponseHook,
 };
-pub use include_dir::Dir;
+pub use include_dir::{self, Dir};
 pub use phase::building;
 pub use protocol::RuntimeLimits as Limits;
+#[cfg(feature = "quickjs")]
+pub use quickjs::QuickJsRenderer;
 pub use renderer::{BunIpcRenderer, RenderError, RenderOutput, RenderRequest, Renderer};
 pub use runtime::redirect_trailing_slash;
+pub use serde;
+pub use serde_json;
 pub use serve::serve;
+pub use tokio;
+#[cfg(feature = "typegen")]
 pub use ts_rs;
+#[cfg(feature = "typegen")]
 pub use ts_rs::TS;
+
+/// Runs a Bifrost application future on a multi-threaded Tokio runtime.
+/// Used by generated App Router entrypoints so user crates don't need a direct
+/// `tokio` dependency in `Cargo.toml`.
+pub fn run<F>(fut: F) -> Result<(), Box<dyn std::error::Error>>
+where
+    F: Future<Output = Result<(), Box<dyn std::error::Error>>>,
+{
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(fut)
+}
 
 use axum::Router;
 use axum::extract::Request;
@@ -304,6 +329,7 @@ impl Builder {
 
     /// Registers a Server-rendered (SSR) route whose props implement [`TS`],
     /// automatically generating typed `PageProps<P>` in `bifrost.d.ts` for Svelte/TS.
+    #[cfg(feature = "typegen")]
     pub fn server_typed<F, Fut, T>(
         mut self,
         pattern: impl Into<String>,
@@ -462,6 +488,7 @@ impl Builder {
     }
 
     /// Attaches a TypeScript props type (`T: TS`) to the most recently added route.
+    #[cfg(feature = "typegen")]
     pub fn with_props_type<T: TS>(mut self) -> Self {
         if let Some(last) = self.routes.last_mut() {
             last.props_ts = Some(T::inline());

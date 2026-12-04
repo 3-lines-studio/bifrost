@@ -1,6 +1,6 @@
 use crate::cargo::{
-    bun_compile_target, cargo_build_binary, ensure_embed_placeholder, resolve_cargo_project,
-    run_binary_phase, which,
+    bun_compile_target, cargo_build_binary, cargo_build_dev_binary, ensure_embed_placeholder,
+    resolve_cargo_project, run_binary_phase, which,
 };
 use crate::navigation::{ClientRoute, client_routes, path_to_slash, write_navigation};
 use crate::view::{Framework, js_quote, package_version};
@@ -42,6 +42,9 @@ pub struct BuildOptions {
     pub export_dir: Option<PathBuf>,
     pub route_params: HashMap<String, Vec<String>>,
     pub version: String,
+    pub precomputed_describe: Option<DescribeResult>,
+    pub precomputed_generate: Option<GenerateResult>,
+    pub precomputed_props_ts: HashMap<String, String>,
 }
 
 impl Default for BuildOptions {
@@ -62,6 +65,9 @@ impl Default for BuildOptions {
             export_dir: None,
             route_params: HashMap::new(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            precomputed_describe: None,
+            precomputed_generate: None,
+            precomputed_props_ts: HashMap::new(),
         }
     }
 }
@@ -78,14 +84,23 @@ pub struct ViewPlan {
 
 pub struct BuildResult {
     pub describe: DescribeResult,
+    #[allow(dead_code)]
     pub output: PathBuf,
+    pub binary: Option<PathBuf>,
 }
 
 pub fn describe(options: &BuildOptions) -> Result<DescribeResult, String> {
+    if let Some(ref pre) = options.precomputed_describe {
+        return Ok(pre.clone());
+    }
     let crate_dir = resolve_cargo_project(&options.dir, &options.package)?;
     let output = resolve_output(&crate_dir, options.output.as_deref());
     ensure_embed_placeholder(&output)?;
-    let binary = cargo_build_binary(&crate_dir, false)?;
+    let binary = if options.development {
+        cargo_build_dev_binary(&crate_dir)?
+    } else {
+        cargo_build_binary(&crate_dir, false)?
+    };
     run_binary_phase(&binary, &crate_dir, "describe")
 }
 
@@ -96,9 +111,31 @@ where
     let crate_dir = resolve_cargo_project(&options.dir, &options.package)?;
     let output = resolve_output(&crate_dir, options.output.as_deref());
     ensure_embed_placeholder(&output)?;
-    let binary = cargo_build_binary(&crate_dir, false)?;
 
-    let describe: DescribeResult = run_binary_phase(&binary, &crate_dir, "describe")?;
+    let need_binary = options.precomputed_describe.is_none()
+        || (!options.external_development && options.precomputed_generate.is_none());
+    let binary = if need_binary {
+        Some(if options.development {
+            cargo_build_dev_binary(&crate_dir)?
+        } else {
+            cargo_build_binary(&crate_dir, false)?
+        })
+    } else {
+        None
+    };
+
+    let describe: DescribeResult = if let Some(ref pre) = options.precomputed_describe {
+        // Still emit bifrost.d.ts with statically extracted props types when skipping the describe binary.
+        let source_root = Path::new(&pre.source_root);
+        let _ = bifrost::typegen::write_types(
+            source_root,
+            &pre.spec.routes,
+            &options.precomputed_props_ts,
+        );
+        pre.clone()
+    } else {
+        run_binary_phase(binary.as_ref().unwrap(), &crate_dir, "describe")?
+    };
     on_describe(&describe);
 
     let generated = if options.external_development {
@@ -118,8 +155,11 @@ where
             limits: describe.limits,
             pages: Vec::new(),
         }
+    } else if let Some(ref pre) = options.precomputed_generate {
+        pre.clone()
     } else {
-        let gen_result: GenerateResult = run_binary_phase(&binary, &crate_dir, "generate")?;
+        let gen_result: GenerateResult =
+            run_binary_phase(binary.as_ref().unwrap(), &crate_dir, "generate")?;
         if gen_result.spec_hash != describe.spec_hash {
             return Err(format!(
                 "bifrost: app declarations changed between describe and generate phases: {} != {}",
@@ -145,7 +185,11 @@ where
     }
     build_res?;
 
-    Ok(BuildResult { describe, output })
+    Ok(BuildResult {
+        describe,
+        output,
+        binary,
+    })
 }
 
 async fn run_build_in_staging(
@@ -271,7 +315,8 @@ async fn run_build_in_staging(
                 refs.push(doc.file.clone());
             }
         }
-        compress_artifacts(temporary, &refs)?
+        let prune_raw = options.export_dir.is_none();
+        compress_artifacts(temporary, &refs, prune_raw)?
     } else {
         Vec::new()
     };
@@ -1125,9 +1170,18 @@ struct CompressRequest {
     paths: Vec<String>,
 }
 
-fn compress_artifacts(output: &Path, refs: &[FileRef]) -> Result<Vec<EncodedFile>, String> {
+fn compress_artifacts(
+    output: &Path,
+    refs: &[FileRef],
+    prune_raw_when_gzipped: bool,
+) -> Result<Vec<EncodedFile>, String> {
+    const MIN_COMPRESS_BYTES: i64 = 512;
     let mut paths_set = BTreeSet::new();
+    let mut raw_sizes: HashMap<String, i64> = HashMap::new();
     for r in refs {
+        if r.size < MIN_COMPRESS_BYTES {
+            continue;
+        }
         let ext = Path::new(&r.path)
             .extension()
             .and_then(|e| e.to_str())
@@ -1137,6 +1191,7 @@ fn compress_artifacts(output: &Path, refs: &[FileRef]) -> Result<Vec<EncodedFile
             "css" | "html" | "js" | "json" | "mjs" | "svg" | "txt" | "xml"
         ) {
             paths_set.insert(r.path.clone());
+            raw_sizes.insert(r.path.clone(), r.size);
         }
     }
     if paths_set.is_empty() {
@@ -1177,15 +1232,29 @@ fn compress_artifacts(output: &Path, refs: &[FileRef]) -> Result<Vec<EncodedFile
 
     let mut encoded = Vec::with_capacity(paths.len() * 2);
     for candidate in &paths {
+        let orig_size = raw_sizes.get(candidate).copied().unwrap_or(0);
+        let mut kept_gzip = false;
         for (enc_name, suffix) in [("br", ".br"), ("gzip", ".gz")] {
             let file_path = output.join(format!("{candidate}{suffix}"));
             let r = file_ref(output, &file_path)
                 .map_err(|e| format!("bifrost: compress {candidate:?}: {e}"))?;
-            encoded.push(EncodedFile {
-                path: candidate.clone(),
-                encoding: enc_name.to_string(),
-                file: r,
-            });
+            if r.size < orig_size {
+                if enc_name == "gzip" {
+                    kept_gzip = true;
+                }
+                encoded.push(EncodedFile {
+                    path: candidate.clone(),
+                    encoding: enc_name.to_string(),
+                    file: r,
+                });
+            } else {
+                let _ = fs::remove_file(&file_path);
+            }
+        }
+        // In single-binary embed mode, drop the redundant uncompressed copy when
+        // gzip exists; the runtime transparently gunzips on demand for identity-only clients.
+        if prune_raw_when_gzipped && kept_gzip {
+            let _ = fs::remove_file(output.join(candidate));
         }
     }
     Ok(encoded)

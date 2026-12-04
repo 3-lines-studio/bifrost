@@ -1,6 +1,11 @@
-use bytes::{BufMut, Bytes, BytesMut};
+#[cfg(feature = "dev")]
+use bytes::BufMut;
+use bytes::{Bytes, BytesMut};
+#[cfg(feature = "dev")]
 use http_body_util::{BodyExt, Full};
+#[cfg(feature = "dev")]
 use hyper::Request;
+#[cfg(feature = "dev")]
 use hyper_util::rt::TokioIo;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -96,7 +101,6 @@ pub trait Renderer: Send + Sync {
 
 struct PooledConn {
     reader: BufReader<UnixStream>,
-    payload: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -198,11 +202,13 @@ impl BunWorker {
 
     async fn wait_healthy_socket(socket: &Path) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(10);
+        let mut delay_ms = 1u64;
         while Instant::now() < deadline {
             if Self::ping_socket(socket).await.is_ok() {
                 return Ok(());
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            delay_ms = (delay_ms + 1).min(5);
         }
         Err(format!(
             "renderer worker did not become healthy on {socket:?}"
@@ -227,14 +233,10 @@ impl BunWorker {
             .map_err(|e| RenderError::Transport(e.to_string()))?;
         Ok(PooledConn {
             reader: BufReader::with_capacity(16 * 1024, stream),
-            payload: Vec::with_capacity(16 * 1024),
         })
     }
 
-    async fn release_conn(&self, mut conn: PooledConn) {
-        if conn.payload.capacity() > 256 * 1024 {
-            conn.payload = Vec::new();
-        }
+    async fn release_conn(&self, conn: PooledConn) {
         let mut guard = self.state.lock().await;
         if guard.idle.len() < 8 {
             guard.idle.push(conn);
@@ -264,12 +266,11 @@ impl BunWorker {
         }
     }
 
-    async fn render(self: &Arc<Self>, encoded_req: &[u8]) -> Result<RenderOutput, RenderError> {
-        let permit = Arc::clone(&self.gate)
-            .acquire_owned()
-            .await
-            .map_err(|_| RenderError::Transport("worker closed".into()))?;
-
+    async fn render_with_permit(
+        self: &Arc<Self>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        encoded_req: &[u8],
+    ) -> Result<RenderOutput, RenderError> {
         // If this future is dropped mid-render (client disconnect / cancellation),
         // `conn` is dropped immediately, closing the Unix socket and triggering
         // Bun's AbortController without returning a dirty socket to the idle pool.
@@ -304,30 +305,32 @@ impl BunWorker {
                 self.recover().await;
                 return Err(RenderError::Transport("frame exceeds limit".into()));
             }
-            conn.payload.resize(size, 0);
-            if size > 0
-                && let Err(e) = conn.reader.read_exact(&mut conn.payload).await
-            {
-                drop(conn);
-                self.recover().await;
-                return Err(RenderError::Transport(e.to_string()));
-            }
+            let payload = if size > 0 {
+                let mut buf = BytesMut::zeroed(size);
+                if let Err(e) = conn.reader.read_exact(&mut buf).await {
+                    drop(conn);
+                    self.recover().await;
+                    return Err(RenderError::Transport(e.to_string()));
+                }
+                buf.freeze()
+            } else {
+                Bytes::new()
+            };
 
             match kind {
                 FRAME_HEAD => {
-                    head = Bytes::copy_from_slice(&conn.payload);
+                    head = payload;
                 }
                 FRAME_BODY => {
-                    let chunk = Bytes::copy_from_slice(&conn.payload);
                     if first_body.is_none() {
-                        first_body = Some(chunk);
+                        first_body = Some(payload);
                     } else {
                         // Second body chunk arrived: switch seamlessly to progressive streaming
                         // while holding `permit` until FRAME_DONE or receiver drop.
                         let (tx, rx) = mpsc::channel(16);
                         let first = first_body.take().unwrap();
                         let _ = tx.send(Ok(first)).await;
-                        let _ = tx.send(Ok(chunk)).await;
+                        let _ = tx.send(Ok(payload)).await;
                         let worker = Arc::clone(self);
                         tokio::spawn(async move {
                             let _permit = permit;
@@ -357,20 +360,23 @@ impl BunWorker {
                                     worker.recover().await;
                                     return;
                                 }
-                                conn.payload.resize(size, 0);
-                                if size > 0
-                                    && let Err(e) = conn.reader.read_exact(&mut conn.payload).await
-                                {
-                                    let _ =
-                                        tx.send(Err(RenderError::Transport(e.to_string()))).await;
-                                    drop(conn);
-                                    worker.recover().await;
-                                    return;
-                                }
+                                let payload = if size > 0 {
+                                    let mut buf = BytesMut::zeroed(size);
+                                    if let Err(e) = conn.reader.read_exact(&mut buf).await {
+                                        let _ = tx
+                                            .send(Err(RenderError::Transport(e.to_string())))
+                                            .await;
+                                        drop(conn);
+                                        worker.recover().await;
+                                        return;
+                                    }
+                                    buf.freeze()
+                                } else {
+                                    Bytes::new()
+                                };
                                 match kind {
                                     FRAME_BODY => {
-                                        let chunk = Bytes::copy_from_slice(&conn.payload);
-                                        if tx.send(Ok(chunk)).await.is_err() {
+                                        if tx.send(Ok(payload)).await.is_err() {
                                             return;
                                         }
                                     }
@@ -379,8 +385,7 @@ impl BunWorker {
                                         return;
                                     }
                                     FRAME_ERROR => {
-                                        let msg =
-                                            String::from_utf8_lossy(&conn.payload).into_owned();
+                                        let msg = String::from_utf8_lossy(&payload).into_owned();
                                         worker.release_conn(conn).await;
                                         let _ = tx.send(Err(RenderError::Remote(msg))).await;
                                         return;
@@ -410,7 +415,7 @@ impl BunWorker {
                     });
                 }
                 FRAME_ERROR => {
-                    let msg = String::from_utf8_lossy(&conn.payload).into_owned();
+                    let msg = String::from_utf8_lossy(&payload).into_owned();
                     self.release_conn(conn).await;
                     drop(permit);
                     return Err(RenderError::Remote(msg));
@@ -511,10 +516,17 @@ impl BunIpcRenderer {
             args,
             work_dir: work_dir.to_path_buf(),
         };
-        let mut workers = Vec::with_capacity(count);
+        let mut set = tokio::task::JoinSet::new();
         for idx in 0..count {
-            workers.push(Arc::new(BunWorker::start(spec.clone(), idx).await?));
+            let s = spec.clone();
+            set.spawn(async move { BunWorker::start(s, idx).await.map(|w| (idx, Arc::new(w))) });
         }
+        let mut slots: Vec<Option<Arc<BunWorker>>> = vec![None; count];
+        while let Some(res) = set.join_next().await {
+            let (idx, worker) = res.map_err(|e| format!("join worker start: {e}"))??;
+            slots[idx] = Some(worker);
+        }
+        let workers: Vec<Arc<BunWorker>> = slots.into_iter().map(Option::unwrap).collect();
         Ok(Self {
             workers,
             next: AtomicUsize::new(0),
@@ -524,31 +536,44 @@ impl BunIpcRenderer {
     }
 }
 
-fn encode_json_payload(req: &RenderRequest<'_>) -> Result<Vec<u8>, RenderError> {
-    let quoted_entry =
-        serde_json::to_string(req.entry).map_err(|e| RenderError::Transport(e.to_string()))?;
+fn write_json_payload_into(buf: &mut Vec<u8>, req: &RenderRequest<'_>) -> Result<(), RenderError> {
     let props = if req.props_json.is_empty() {
         b"{}"
     } else {
         req.props_json
     };
-    let mut buf = Vec::with_capacity(32 + quoted_entry.len() + props.len());
     buf.extend_from_slice(br#"{"entry":"#);
-    buf.extend_from_slice(quoted_entry.as_bytes());
+    if !req.entry.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20) {
+        buf.push(b'"');
+        buf.extend_from_slice(req.entry.as_bytes());
+        buf.push(b'"');
+    } else {
+        let quoted_entry =
+            serde_json::to_string(req.entry).map_err(|e| RenderError::Transport(e.to_string()))?;
+        buf.extend_from_slice(quoted_entry.as_bytes());
+    }
     buf.extend_from_slice(br#","props":"#);
     buf.extend_from_slice(props);
     if req.head_only {
         buf.extend_from_slice(br#","headOnly":true"#);
     }
     buf.push(b'}');
+    Ok(())
+}
+
+#[cfg(feature = "dev")]
+fn encode_json_payload(req: &RenderRequest<'_>) -> Result<Vec<u8>, RenderError> {
+    let mut buf = Vec::with_capacity(32 + req.entry.len() + req.props_json.len());
+    write_json_payload_into(&mut buf, req)?;
     Ok(buf)
 }
 
 fn encode_framed_request(req: &RenderRequest<'_>) -> Result<Vec<u8>, RenderError> {
-    let json = encode_json_payload(req)?;
-    let mut buf = Vec::with_capacity(4 + json.len());
-    buf.extend_from_slice(&(json.len() as u32).to_be_bytes());
-    buf.extend_from_slice(&json);
+    let mut buf = Vec::with_capacity(40 + req.entry.len() + req.props_json.len());
+    buf.extend_from_slice(&[0u8; 4]);
+    write_json_payload_into(&mut buf, req)?;
+    let len = (buf.len() - 4) as u32;
+    buf[..4].copy_from_slice(&len.to_be_bytes());
     Ok(buf)
 }
 
@@ -596,8 +621,21 @@ impl Renderer for BunIpcRenderer {
                 },
             };
             let encoded = encode_framed_request(&req)?;
-            let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.workers.len();
-            self.workers[idx].render(&encoded).await
+            let count = self.workers.len();
+            let start = self.next.fetch_add(1, Ordering::Relaxed) % count;
+            // Idle-first dispatch: grab an immediately free worker before queueing.
+            for offset in 0..count {
+                let worker = &self.workers[(start + offset) % count];
+                if let Ok(permit) = Arc::clone(&worker.gate).try_acquire_owned() {
+                    return worker.render_with_permit(permit, &encoded).await;
+                }
+            }
+            let worker = &self.workers[start];
+            let permit = Arc::clone(&worker.gate)
+                .acquire_owned()
+                .await
+                .map_err(|_| RenderError::Transport("worker closed".into()))?;
+            worker.render_with_permit(permit, &encoded).await
         })
     }
 
@@ -615,11 +653,13 @@ impl Renderer for BunIpcRenderer {
 // Development: ViteDevRenderer (HTTP/1.1 over Unix socket to dev_runtime.ts)
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "dev")]
 pub struct ViteDevRenderer {
     socket: PathBuf,
     gate: Semaphore,
 }
 
+#[cfg(feature = "dev")]
 impl ViteDevRenderer {
     pub async fn attach(socket: impl Into<PathBuf>) -> Result<Self, String> {
         let renderer = Self {
@@ -660,6 +700,7 @@ impl ViteDevRenderer {
     }
 }
 
+#[cfg(feature = "dev")]
 fn decode_frames(mut raw: &[u8]) -> Result<RenderOutput, RenderError> {
     let mut head = Bytes::new();
     let mut body = BytesMut::new();
@@ -700,6 +741,7 @@ fn decode_frames(mut raw: &[u8]) -> Result<RenderOutput, RenderError> {
     ))
 }
 
+#[cfg(feature = "dev")]
 impl Renderer for ViteDevRenderer {
     fn render<'a>(
         &'a self,

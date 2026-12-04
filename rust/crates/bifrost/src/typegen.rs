@@ -126,15 +126,6 @@ pub fn route_params_ts(pattern: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ts_rs::TS;
-
-    #[derive(TS)]
-    #[allow(dead_code)]
-    struct SampleProps {
-        name: String,
-        items: Vec<String>,
-        active: Option<bool>,
-    }
 
     #[test]
     fn generates_route_params_ts() {
@@ -147,8 +138,19 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "typegen")]
     #[test]
     fn ts_rs_inline_type_is_clean() {
+        use ts_rs::TS;
+
+        #[derive(TS)]
+        #[allow(dead_code)]
+        struct SampleProps {
+            name: String,
+            items: Vec<String>,
+            active: Option<bool>,
+        }
+
         let inline = SampleProps::inline();
         assert!(inline.contains("name: string"));
         assert!(inline.contains("items: Array<string>"));

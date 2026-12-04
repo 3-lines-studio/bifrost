@@ -64,12 +64,49 @@ function bifrostRoutesPlugin(): Plugin {
   };
 }
 
+function hasUserViteConfig(dir: string): boolean {
+  for (const name of ["vite.config.ts", "vite.config.js", "vite.config.mjs", "vite.config.mts", "vite.config.cjs", "vite.config.cts"]) {
+    if (existsSync(path.join(dir, name))) return true;
+  }
+  return false;
+}
+
+async function defaultFrameworkPlugins(dir: string): Promise<any[]> {
+  let deps: Record<string, string> = {};
+  try {
+    const pkg = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8"));
+    deps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
+  } catch {
+    return [];
+  }
+  const plugins: any[] = [];
+  if (deps["@sveltejs/vite-plugin-svelte"]) {
+    const mod = await import("@sveltejs/vite-plugin-svelte");
+    const hasSvelteCfg = existsSync(path.join(dir, "svelte.config.js")) || existsSync(path.join(dir, "svelte.config.mjs"));
+    plugins.push(mod.svelte(hasSvelteCfg ? undefined : { compilerOptions: { experimental: { async: true } } }));
+  } else if (deps["@vitejs/plugin-react"]) {
+    const mod = await import("@vitejs/plugin-react");
+    plugins.push(mod.default());
+  } else if (deps["@solidjs/vite-plugin"]) {
+    const mod = await import("@solidjs/vite-plugin");
+    plugins.push(mod.default({ ssr: true }));
+  }
+  if (deps["@tailwindcss/vite"]) {
+    const tw = await import("@tailwindcss/vite");
+    plugins.push(tw.default());
+  }
+  return plugins;
+}
+
+const useAutoConfig = !viteConfig && !hasUserViteConfig(root);
+const autoPlugins = useAutoConfig ? await defaultFrameworkPlugins(root) : [];
+
 const vite = await createServer({
   root,
-  configFile: viteConfig,
+  configFile: useAutoConfig ? false : viteConfig,
   appType: "custom",
   base: "/_bifrost/dev/",
-  plugins: [bifrostRoutesPlugin()],
+  plugins: [...autoPlugins, bifrostRoutesPlugin()],
   server: {
     host: "127.0.0.1",
     port,
@@ -172,6 +209,19 @@ async function handleRender(request: Request): Promise<Response> {
     const cssLinks = (await collectSsrCss(input.entry))
       .map((url) => `<link rel="stylesheet" href="${url}">`)
       .join("") + head;
+    if (typeof rendered.body === "string" || rendered.body instanceof Uint8Array) {
+      const chunks: Uint8Array[] = [frame(HEAD, cssLinks)];
+      if (rendered.body.length > 0) chunks.push(frame(BODY, rendered.body));
+      chunks.push(frame(DONE));
+      const total = chunks.reduce((acc, c) => acc + c.length, 0);
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        out.set(c, off);
+        off += c.length;
+      }
+      return new Response(out, { headers: { "content-type": "application/octet-stream" } });
+    }
     const body: ReadableStream<Uint8Array> = rendered.body;
     if (!body || typeof body.getReader !== "function") {
       throw new Error(`module ${input.entry} returned an invalid body stream`);
