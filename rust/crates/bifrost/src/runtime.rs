@@ -35,7 +35,7 @@ use std::future::Future;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 #[cfg(feature = "dev")]
@@ -178,29 +178,31 @@ impl PreparedArtifact {
 }
 
 fn accepts_gzip(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::ACCEPT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| {
-            s.split(',').any(|part| {
-                let mut iter = part.split(';').map(str::trim);
-                let Some(enc) = iter.next() else {
-                    return false;
-                };
-                if !enc.eq_ignore_ascii_case("gzip") {
-                    return false;
-                }
-                for param in iter {
-                    if let Some((k, v)) = param.split_once('=')
-                        && k.trim().eq_ignore_ascii_case("q")
-                    {
-                        return v.trim().parse::<f64>().map(|q| q > 0.0).unwrap_or(false);
-                    }
-                }
-                true
-            })
-        })
-        .unwrap_or(false)
+    let Some(raw) = headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    if !raw.contains(';') {
+        return raw
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case("gzip"));
+    }
+    raw.split(',').any(|part| {
+        let mut iter = part.split(';').map(str::trim);
+        let Some(enc) = iter.next() else {
+            return false;
+        };
+        if !enc.eq_ignore_ascii_case("gzip") {
+            return false;
+        }
+        for param in iter {
+            if let Some((k, v)) = param.split_once('=')
+                && k.trim().eq_ignore_ascii_case("q")
+            {
+                return v.trim().parse::<f64>().map(|q| q > 0.0).unwrap_or(false);
+            }
+        }
+        true
+    })
 }
 
 const MIN_GZIP_BYTES: usize = 1024;
@@ -360,18 +362,175 @@ struct NavigationPage<'a> {
     head: &'a str,
 }
 
+#[derive(Clone)]
+struct CachedPage {
+    content_type: HeaderValue,
+    cache_control: HeaderValue,
+    extra_headers: HeaderMap,
+    identity: Bytes,
+    gzip: Option<Bytes>,
+    fresh_until: Instant,
+    stale_until: Instant,
+}
+
+impl CachedPage {
+    fn to_response(&self, want_gzip: bool) -> (Response, usize) {
+        let (body, gzipped) = if want_gzip {
+            match self.gzip {
+                Some(ref gz) => (gz.clone(), true),
+                None => (self.identity.clone(), false),
+            }
+        } else {
+            (self.identity.clone(), false)
+        };
+        let len = body.len();
+        let mut builder = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, self.content_type.clone())
+            .header(header::CACHE_CONTROL, self.cache_control.clone())
+            .header(
+                header::VARY,
+                if gzipped {
+                    HeaderValue::from_static("Accept, Accept-Encoding")
+                } else {
+                    HeaderValue::from_static("Accept")
+                },
+            )
+            .header(header::CONTENT_LENGTH, len);
+        if gzipped {
+            builder = builder.header(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        }
+        if let Some(headers_mut) = builder.headers_mut() {
+            for (name, value) in &self.extra_headers {
+                headers_mut.append(name, value.clone());
+            }
+        }
+        (builder.body(Body::from(body)).unwrap(), len)
+    }
+}
+
+const PAGE_CACHE_MAX_ENTRIES: usize = 256;
+const PAGE_CACHE_MAX_BYTES: usize = 256 * 1024;
+
+struct PageCache {
+    entries: RwLock<HashMap<String, CachedPage>>,
+    refreshing: RwLock<std::collections::HashSet<String>>,
+}
+
+impl PageCache {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entries: RwLock::new(HashMap::new()),
+            refreshing: RwLock::new(std::collections::HashSet::new()),
+        })
+    }
+
+    fn get(&self, key: &str, now: Instant) -> Option<(CachedPage, bool)> {
+        let guard = self.entries.read().ok()?;
+        let entry = guard.get(key)?;
+        if now < entry.fresh_until {
+            Some((entry.clone(), false))
+        } else if now < entry.stale_until {
+            Some((entry.clone(), true))
+        } else {
+            None
+        }
+    }
+
+    fn insert(&self, key: String, entry: CachedPage) {
+        let Ok(mut guard) = self.entries.write() else {
+            return;
+        };
+        if guard.len() >= PAGE_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
+            let now = Instant::now();
+            guard.retain(|_, v| now < v.stale_until);
+            if guard.len() >= PAGE_CACHE_MAX_ENTRIES
+                && let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.fresh_until)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest);
+            }
+        }
+        guard.insert(key, entry);
+    }
+
+    fn try_begin_refresh(&self, key: &str) -> bool {
+        self.refreshing
+            .write()
+            .map(|mut s| s.insert(key.to_string()))
+            .unwrap_or(false)
+    }
+
+    fn end_refresh(&self, key: &str) {
+        if let Ok(mut s) = self.refreshing.write() {
+            s.remove(key);
+        }
+    }
+}
+
+/// Parses `Cache-Control` for safe in-memory public SSR caching (`public` + positive
+/// `s-maxage` or `max-age`, no `private`/`no-store`/`no-cache`).
+/// Returns `(fresh_ttl, stale_while_revalidate)`.
+fn parse_public_cache_policy(header: &str) -> Option<(Duration, Duration)> {
+    let mut is_public = false;
+    let mut s_maxage: Option<u64> = None;
+    let mut max_age: Option<u64> = None;
+    let mut swr: u64 = 0;
+
+    for part in header.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("private")
+            || trimmed.eq_ignore_ascii_case("no-store")
+            || trimmed.eq_ignore_ascii_case("no-cache")
+        {
+            return None;
+        }
+        if trimmed.eq_ignore_ascii_case("public") {
+            is_public = true;
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            let val = v.trim().trim_matches('"');
+            if key.eq_ignore_ascii_case("s-maxage") {
+                s_maxage = val.parse::<u64>().ok();
+            } else if key.eq_ignore_ascii_case("max-age") {
+                max_age = val.parse::<u64>().ok();
+            } else if key.eq_ignore_ascii_case("stale-while-revalidate") {
+                swr = val.parse::<u64>().unwrap_or(0);
+            }
+        }
+    }
+    if !is_public {
+        return None;
+    }
+    let ttl = s_maxage.or(max_age)?;
+    if ttl == 0 {
+        return None;
+    }
+    Some((Duration::from_secs(ttl), Duration::from_secs(swr)))
+}
+
 struct ServerRouteState {
     pattern: String,
     renderer: Arc<dyn Renderer>,
     entry: String,
     shell: Shell,
     loader: Option<BoxLoader>,
-    cache_control: String,
+    cache_control: HeaderValue,
+    cache_policy: Option<(Duration, Duration)>,
     cache_fn: Option<CacheControlFn>,
+    page_cache: Option<Arc<PageCache>>,
     limits: RuntimeLimits,
     hooks: Hooks,
     navigation_view: Option<String>,
     navigation_build: Option<String>,
+    is_dev: bool,
 }
 
 enum RouteOutcome {
@@ -424,14 +583,19 @@ async fn handle_server_route_inner(
 ) -> RouteOutcome {
     let is_head = req.method() == Method::HEAD;
     let want_gzip = !is_head && accepts_gzip(req.headers());
-    let dynamic_cache = state
+    let (effective_cache, effective_policy) = match state
         .cache_fn
         .as_ref()
         .and_then(|f| f(&req))
-        .filter(|s| !s.is_empty());
-    let effective_cache = dynamic_cache
-        .as_deref()
-        .unwrap_or(state.cache_control.as_str());
+        .filter(|s| !s.is_empty())
+    {
+        Some(dyn_str) => {
+            let policy = parse_public_cache_policy(&dyn_str);
+            let hdr = HeaderValue::from_str(&dyn_str).unwrap_or_else(|_| state.cache_control.clone());
+            (hdr, policy)
+        }
+        None => (state.cache_control.clone(), state.cache_policy),
+    };
     let accept_header = req
         .headers()
         .get(header::ACCEPT)
@@ -443,6 +607,131 @@ async fn handle_server_route_inner(
     let is_markdown = cfg!(feature = "markdown")
         && (req.extensions().get::<MarkdownRequested>().is_some()
             || accepts_markdown(accept_header));
+
+    let cache_key: Option<String> = if let (Some(cache), Some(_policy)) =
+        (&state.page_cache, effective_policy)
+        && !state.is_dev
+        && !is_navigation
+        && (req.method() == Method::GET || is_head)
+        && !req.headers().contains_key(header::AUTHORIZATION)
+        && !req.headers().contains_key(header::COOKIE)
+    {
+        let pq = req
+            .uri()
+            .path_and_query()
+            .map(|p| p.as_str())
+            .unwrap_or("/");
+        let key = if is_markdown {
+            format!("md:{pq}")
+        } else {
+            format!("html:{pq}")
+        };
+        if let Some((cached, is_stale)) = cache.get(&key, Instant::now()) {
+            if is_stale && cache.try_begin_refresh(&key) {
+                let bg_state = Arc::clone(&state);
+                let bg_req = crate::app_router::clone_request_head(&req);
+                let bg_cache = Arc::clone(cache);
+                let bg_key = key.clone();
+                tokio::spawn(async move {
+                    let _ = handle_server_route_uncached(bg_state, bg_req, None).await;
+                    bg_cache.end_refresh(&bg_key);
+                });
+            }
+            let (resp, len) = cached.to_response(want_gzip);
+            return RouteOutcome::Immediate {
+                response: resp,
+                bytes: len,
+                error: None,
+            };
+        }
+        Some(key)
+    } else {
+        None
+    };
+
+    handle_server_route_render(
+        state,
+        req,
+        req_started,
+        want_gzip,
+        effective_cache,
+        effective_policy,
+        is_navigation,
+        is_markdown,
+        cache_key,
+    )
+    .await
+}
+
+async fn handle_server_route_uncached(
+    state: Arc<ServerRouteState>,
+    req: Request,
+    req_started: Option<Instant>,
+) -> RouteOutcome {
+    let is_head = req.method() == Method::HEAD;
+    let want_gzip = !is_head && accepts_gzip(req.headers());
+    let (effective_cache, effective_policy) = match state
+        .cache_fn
+        .as_ref()
+        .and_then(|f| f(&req))
+        .filter(|s| !s.is_empty())
+    {
+        Some(dyn_str) => {
+            let policy = parse_public_cache_policy(&dyn_str);
+            let hdr = HeaderValue::from_str(&dyn_str).unwrap_or_else(|_| state.cache_control.clone());
+            (hdr, policy)
+        }
+        None => (state.cache_control.clone(), state.cache_policy),
+    };
+    let accept_header = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let is_navigation = state.navigation_view.is_some()
+        && req.method() == Method::GET
+        && accept_header == NAVIGATION_MEDIA_TYPE;
+    let is_markdown = cfg!(feature = "markdown")
+        && (req.extensions().get::<MarkdownRequested>().is_some()
+            || accepts_markdown(accept_header));
+    let cache_key = effective_policy.map(|_| {
+        let pq = req
+            .uri()
+            .path_and_query()
+            .map(|p| p.as_str())
+            .unwrap_or("/");
+        if is_markdown {
+            format!("md:{pq}")
+        } else {
+            format!("html:{pq}")
+        }
+    });
+    handle_server_route_render(
+        state,
+        req,
+        req_started,
+        want_gzip,
+        effective_cache,
+        effective_policy,
+        is_navigation,
+        is_markdown,
+        cache_key,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_server_route_render(
+    state: Arc<ServerRouteState>,
+    req: Request,
+    req_started: Option<Instant>,
+    want_gzip: bool,
+    effective_cache: HeaderValue,
+    effective_policy: Option<(Duration, Duration)>,
+    is_navigation: bool,
+    is_markdown: bool,
+    cache_key: Option<String>,
+) -> RouteOutcome {
 
     let loaded = match &state.loader {
         Some(loader) => {
@@ -551,14 +840,35 @@ async fn handle_server_route_inner(
                         };
                     }
                 };
-                let len = md.len();
+                let md_bytes = Bytes::from(md);
+                let len = md_bytes.len();
+                if let (Some(cache), Some(key), Some((ttl, swr))) =
+                    (&state.page_cache, cache_key, effective_policy)
+                    && loaded.status == StatusCode::OK
+                    && len <= PAGE_CACHE_MAX_BYTES
+                {
+                    let now = Instant::now();
+                    let entry = CachedPage {
+                        content_type: HeaderValue::from_static("text/markdown; charset=utf-8"),
+                        cache_control: effective_cache.clone(),
+                        extra_headers: loaded.headers.clone(),
+                        identity: md_bytes.clone(),
+                        gzip: None,
+                        fresh_until: now + ttl,
+                        stale_until: now + ttl + swr,
+                    };
+                    cache.insert(key, entry);
+                }
                 let resp = Response::builder()
                     .status(loaded.status)
-                    .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8")
+                    .header(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/markdown; charset=utf-8"),
+                    )
                     .header(header::CACHE_CONTROL, effective_cache)
-                    .header(header::VARY, "Accept")
+                    .header(header::VARY, HeaderValue::from_static("Accept"))
                     .header(header::CONTENT_LENGTH, len)
-                    .body(Body::from(md))
+                    .body(Body::from(md_bytes))
                     .unwrap();
                 return RouteOutcome::Immediate {
                     response: resp,
@@ -578,10 +888,38 @@ async fn handle_server_route_inner(
             let html = state
                 .shell
                 .render_buffered(&head, &body, &safe_json, &loaded.document);
+            if let (Some(cache), Some(key), Some((ttl, swr))) =
+                (&state.page_cache, cache_key, effective_policy)
+                && loaded.status == StatusCode::OK
+                && html.len() <= PAGE_CACHE_MAX_BYTES
+            {
+                let gzip = if html.len() >= MIN_GZIP_BYTES {
+                    gzip_bytes(&html).filter(|gz| gz.len() < html.len())
+                } else {
+                    None
+                };
+                let now = Instant::now();
+                let entry = CachedPage {
+                    content_type: HeaderValue::from_static("text/html; charset=utf-8"),
+                    cache_control: effective_cache.clone(),
+                    extra_headers: loaded.headers.clone(),
+                    identity: html,
+                    gzip,
+                    fresh_until: now + ttl,
+                    stale_until: now + ttl + swr,
+                };
+                let (response, bytes) = entry.to_response(want_gzip);
+                cache.insert(key, entry);
+                return RouteOutcome::Immediate {
+                    response,
+                    bytes,
+                    error: None,
+                };
+            }
             RouteOutcome::Immediate {
                 response: build_encoded_response(
                     loaded.status,
-                    "text/html; charset=utf-8",
+                    HeaderValue::from_static("text/html; charset=utf-8"),
                     effective_cache,
                     &loaded.headers,
                     html,
@@ -638,14 +976,35 @@ async fn handle_server_route_inner(
                         };
                     }
                 };
-                let len = md.len();
+                let md_bytes = Bytes::from(md);
+                let len = md_bytes.len();
+                if let (Some(cache), Some(key), Some((ttl, swr))) =
+                    (&state.page_cache, cache_key, effective_policy)
+                    && loaded.status == StatusCode::OK
+                    && len <= PAGE_CACHE_MAX_BYTES
+                {
+                    let now = Instant::now();
+                    let entry = CachedPage {
+                        content_type: HeaderValue::from_static("text/markdown; charset=utf-8"),
+                        cache_control: effective_cache.clone(),
+                        extra_headers: loaded.headers.clone(),
+                        identity: md_bytes.clone(),
+                        gzip: None,
+                        fresh_until: now + ttl,
+                        stale_until: now + ttl + swr,
+                    };
+                    cache.insert(key, entry);
+                }
                 let resp = Response::builder()
                     .status(loaded.status)
-                    .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8")
+                    .header(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/markdown; charset=utf-8"),
+                    )
                     .header(header::CACHE_CONTROL, effective_cache)
-                    .header(header::VARY, "Accept")
+                    .header(header::VARY, HeaderValue::from_static("Accept"))
                     .header(header::CONTENT_LENGTH, len)
-                    .body(Body::from(md))
+                    .body(Body::from(md_bytes))
                     .unwrap();
                 return RouteOutcome::Immediate {
                     response: resp,
@@ -681,9 +1040,12 @@ async fn handle_server_route_inner(
             };
             let mut builder = Response::builder()
                 .status(loaded.status)
-                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                .header(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/html; charset=utf-8"),
+                )
                 .header(header::CACHE_CONTROL, effective_cache)
-                .header(header::VARY, "Accept");
+                .header(header::VARY, HeaderValue::from_static("Accept"));
             if let Some(headers_mut) = builder.headers_mut() {
                 for (name, value) in &loaded.headers {
                     headers_mut.append(name, value.clone());
@@ -703,10 +1065,7 @@ async fn handle_server_route_inner(
         Err(err) => {
             let err_str = err.to_string();
             if loaded.error_fallbacks > 0 {
-                let is_dev = std::env::var("BIFROST_DEV_DIR")
-                    .map(|v| !v.is_empty())
-                    .unwrap_or(false);
-                let message = if is_dev {
+                let message = if state.is_dev {
                     err_str.clone()
                 } else {
                     "Internal Server Error".to_string()
@@ -742,7 +1101,7 @@ async fn handle_server_route_inner(
                         return RouteOutcome::Immediate {
                             response: build_encoded_response(
                                 StatusCode::INTERNAL_SERVER_ERROR,
-                                "text/html; charset=utf-8",
+                                HeaderValue::from_static("text/html; charset=utf-8"),
                                 effective_cache,
                                 &HeaderMap::new(),
                                 html,
@@ -799,8 +1158,8 @@ fn build_navigation_response(
     };
     build_encoded_response(
         loaded.status,
-        NAVIGATION_MEDIA_TYPE,
-        "no-store",
+        HeaderValue::from_static(NAVIGATION_MEDIA_TYPE),
+        HeaderValue::from_static("no-store"),
         &loaded.headers,
         json,
         want_gzip,
@@ -809,8 +1168,8 @@ fn build_navigation_response(
 
 fn build_encoded_response(
     status: StatusCode,
-    content_type: &'static str,
-    cache_control: &str,
+    content_type: HeaderValue,
+    cache_control: HeaderValue,
     extra_headers: &HeaderMap,
     payload: Bytes,
     want_gzip: bool,
@@ -830,14 +1189,14 @@ fn build_encoded_response(
         .header(
             header::VARY,
             if gzipped {
-                "Accept, Accept-Encoding"
+                HeaderValue::from_static("Accept, Accept-Encoding")
             } else {
-                "Accept"
+                HeaderValue::from_static("Accept")
             },
         )
         .header(header::CONTENT_LENGTH, body.len());
     if gzipped {
-        builder = builder.header(header::CONTENT_ENCODING, "gzip");
+        builder = builder.header(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
     }
     if let Some(headers_mut) = builder.headers_mut() {
         for (name, value) in extra_headers {
@@ -1467,19 +1826,36 @@ pub async fn compile_runtime(
                 } else {
                     (None, None)
                 };
+                let (cache_hdr, cache_policy) = match cache_control {
+                    Some(v) => {
+                        let policy = parse_public_cache_policy(&v);
+                        let hdr = HeaderValue::from_str(&v)
+                            .unwrap_or_else(|_| HeaderValue::from_static(DEFAULT_CACHE_CONTROL));
+                        (hdr, policy)
+                    }
+                    None => (HeaderValue::from_static(DEFAULT_CACHE_CONTROL), None),
+                };
+                let page_cache = if dev_dir.is_none() && (cache_policy.is_some() || cache_fn.is_some())
+                {
+                    Some(PageCache::new())
+                } else {
+                    None
+                };
                 let state = Arc::new(ServerRouteState {
                     pattern: decl.pattern.clone(),
                     renderer: r,
                     entry: server_entry,
                     shell,
                     loader,
-                    cache_control: cache_control
-                        .unwrap_or_else(|| DEFAULT_CACHE_CONTROL.to_string()),
+                    cache_control: cache_hdr,
+                    cache_policy,
                     cache_fn,
+                    page_cache,
                     limits,
                     hooks: hooks.clone(),
                     navigation_view: nav_view,
                     navigation_build: nav_build,
+                    is_dev: dev_dir.is_some(),
                 });
                 router = router.route(&route_pat, get(handle_server_route).with_state(state));
             }
@@ -1745,6 +2121,23 @@ mod tests {
         let input = b"<html><body><h1>Hello Bifrost Rust</h1></body></html>";
         let gz = gzip_bytes(input).unwrap();
         assert_eq!(&gz[..2], &[0x1f, 0x8b]);
+    }
+
+    #[test]
+    fn parse_public_cache_policy_enforces_safety() {
+        assert_eq!(
+            parse_public_cache_policy("public, s-maxage=60, stale-while-revalidate=30"),
+            Some((Duration::from_secs(60), Duration::from_secs(30)))
+        );
+        assert_eq!(
+            parse_public_cache_policy("public, max-age=10"),
+            Some((Duration::from_secs(10), Duration::ZERO))
+        );
+        assert_eq!(parse_public_cache_policy("private, max-age=60"), None);
+        assert_eq!(parse_public_cache_policy("public, no-store, max-age=60"), None);
+        assert_eq!(parse_public_cache_policy("public, no-cache"), None);
+        assert_eq!(parse_public_cache_policy("max-age=60"), None);
+        assert_eq!(parse_public_cache_policy("public, max-age=0"), None);
     }
 
     #[test]

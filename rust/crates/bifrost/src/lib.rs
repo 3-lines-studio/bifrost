@@ -18,8 +18,6 @@ pub mod hooks;
 pub mod markdown;
 pub mod phase;
 pub mod protocol;
-#[cfg(feature = "quickjs")]
-pub mod quickjs;
 pub mod renderer;
 pub mod runtime;
 pub mod serve;
@@ -36,8 +34,6 @@ pub use hooks::{
 pub use include_dir::{self, Dir};
 pub use phase::building;
 pub use protocol::RuntimeLimits as Limits;
-#[cfg(feature = "quickjs")]
-pub use quickjs::QuickJsRenderer;
 pub use renderer::{BunIpcRenderer, RenderError, RenderOutput, RenderRequest, Renderer};
 pub use runtime::redirect_trailing_slash;
 pub use serde;
@@ -49,17 +45,32 @@ pub use ts_rs;
 #[cfg(feature = "typegen")]
 pub use ts_rs::TS;
 
-/// Runs a Bifrost application future on a multi-threaded Tokio runtime.
-/// Used by generated App Router entrypoints so user crates don't need a direct
-/// `tokio` dependency in `Cargo.toml`.
+/// Runs a Bifrost application future on a Tokio runtime.
+/// Automatically uses a lightweight single-threaded runtime (`current_thread`)
+/// on 1-vCPU containers or when `BIFROST_SINGLE_THREAD=1`, and `multi_thread`
+/// otherwise. Used by generated App Router entrypoints so user crates don't
+/// need a direct `tokio` dependency in `Cargo.toml`.
 pub fn run<F>(fut: F) -> Result<(), Box<dyn std::error::Error>>
 where
     F: Future<Output = Result<(), Box<dyn std::error::Error>>>,
 {
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(fut)
+    let single_thread = std::env::var("BIFROST_SINGLE_THREAD")
+        .ok()
+        .as_deref()
+        == Some("1")
+        || std::thread::available_parallelism()
+            .map(|n| n.get() <= 1)
+            .unwrap_or(false);
+    let rt = if single_thread {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+    };
+    rt.block_on(fut)
 }
 
 use axum::Router;

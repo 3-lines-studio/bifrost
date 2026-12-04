@@ -503,3 +503,94 @@ async fn dynamic_cache_fn_overrides_cache_control_per_request() {
         "private, no-store"
     );
 }
+
+struct BufferedMockRenderer;
+
+impl Renderer for BufferedMockRenderer {
+    fn render<'a>(
+        &'a self,
+        _req: RenderRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<RenderOutput, RenderError>> + Send + 'a>> {
+        Box::pin(async {
+            Ok(RenderOutput::Buffered {
+                head: Bytes::from_static(b"<title>Cached</title>"),
+                body: Bytes::from_static(b"<main>hello cached ssr</main>"),
+            })
+        })
+    }
+
+    fn health<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<(), RenderError>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn public_cache_control_caches_ssr_and_bypasses_cookie_and_auth() {
+    let loader_hits = Arc::new(AtomicUsize::new(0));
+    let lh = Arc::clone(&loader_hits);
+
+    let app = Bifrost::builder()
+        .framework("svelte")
+        .assets(manifest_dir_for_single_server_route())
+        .renderer(Arc::new(BufferedMockRenderer))
+        .server("/", "pages/home.svelte", move |_req| {
+            let lh = Arc::clone(&lh);
+            async move {
+                lh.fetch_add(1, Ordering::SeqCst);
+                Ok(PageData::new(SimpleProps { hello: "cached" }))
+            }
+        })
+        .with_cache("public, s-maxage=60, stale-while-revalidate=30")
+        .build()
+        .await
+        .unwrap();
+
+    let router = app.router();
+
+    // 1st request populates cache
+    let r1 = router
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(loader_hits.load(Ordering::SeqCst), 1);
+
+    // 2nd anonymous request hits cache (loader NOT called again)
+    let r2 = router
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(loader_hits.load(Ordering::SeqCst), 1);
+
+    // Request with Cookie bypasses cache
+    let r3 = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(header::COOKIE, "session=abc")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    assert_eq!(loader_hits.load(Ordering::SeqCst), 2);
+
+    // Request with Authorization bypasses cache
+    let r4 = router
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(header::AUTHORIZATION, "Bearer tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r4.status(), StatusCode::OK);
+    assert_eq!(loader_hits.load(Ordering::SeqCst), 3);
+}

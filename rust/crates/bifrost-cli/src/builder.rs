@@ -376,6 +376,14 @@ async fn run_build_in_staging(
         manifest.build_id = digest_bytes(&canonical);
     }
 
+    // Stamp build_id into embed.placeholder so rustc's include_dir! tracks asset
+    // rebuilds automatically without requiring a build.rs script.
+    fs::write(
+        temporary.join("embed.placeholder"),
+        format!("{}\n", manifest.build_id),
+    )
+    .map_err(|e| format!("bifrost: write embed.placeholder: {e}"))?;
+
     let mut manifest_data = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| format!("bifrost: encode manifest: {e}"))?;
     manifest_data.push(b'\n');

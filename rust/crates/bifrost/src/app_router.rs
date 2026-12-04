@@ -93,7 +93,7 @@ pub fn request_segments(value: &str) -> serde_json::Value {
 }
 
 /// Single-pass JSON splicing that appends `params`, `searchParams`, and `pathname`
-/// onto an already-serialized JSON object without intermediate map deserialization.
+/// onto an already-serialized JSON object without intermediate buffers or map clones.
 pub fn enrich_props_json(
     base_json: &[u8],
     params: &[(&str, serde_json::Value)],
@@ -109,39 +109,46 @@ pub fn enrich_props_json(
         return Err(Error::new("page props must be a JSON object"));
     }
 
-    let params_json = if params.is_empty() {
-        b"{}".to_vec()
-    } else {
-        let mut map = serde_json::Map::with_capacity(params.len());
-        for (k, v) in params {
-            map.insert((*k).to_string(), v.clone());
-        }
-        serde_json::to_vec(&map)?
-    };
-
-    let search_json = match raw_query {
-        Some(q) if !q.is_empty() => serde_json::to_vec(&parse_search_params(Some(q)))?,
-        _ => b"{}".to_vec(),
-    };
-    let path_json = serde_json::to_vec(pathname)?;
-
-    let mut out = Vec::with_capacity(
-        base.len() + params_json.len() + search_json.len() + path_json.len() + 48,
-    );
+    let extra_est = 64 + pathname.len() + params.len() * 24 + raw_query.map_or(0, str::len);
+    let mut out = Vec::with_capacity(base.len() + extra_est);
     if base.len() == 2 {
         out.push(b'{');
     } else {
         out.extend_from_slice(&base[..base.len() - 1]);
         out.push(b',');
     }
-    out.extend_from_slice(br#""params":"#);
-    out.extend_from_slice(&params_json);
-    out.extend_from_slice(br#","searchParams":"#);
-    out.extend_from_slice(&search_json);
+
+    out.extend_from_slice(br#""params":{"#);
+    for (idx, (k, v)) in params.iter().enumerate() {
+        if idx > 0 {
+            out.push(b',');
+        }
+        write_json_str(&mut out, k);
+        out.push(b':');
+        match v {
+            serde_json::Value::String(s) => write_json_str(&mut out, s),
+            other => serde_json::to_writer(&mut out, other)?,
+        }
+    }
+    out.extend_from_slice(br#"},"searchParams":"#);
+    match raw_query {
+        Some(q) if !q.is_empty() => serde_json::to_writer(&mut out, &parse_search_params(Some(q)))?,
+        _ => out.extend_from_slice(b"{}"),
+    }
     out.extend_from_slice(br#","pathname":"#);
-    out.extend_from_slice(&path_json);
+    write_json_str(&mut out, pathname);
     out.push(b'}');
     Ok(out)
+}
+
+fn write_json_str(dst: &mut Vec<u8>, s: &str) {
+    if !s.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20) {
+        dst.push(b'"');
+        dst.extend_from_slice(s.as_bytes());
+        dst.push(b'"');
+    } else {
+        let _ = serde_json::to_writer(dst, s);
+    }
 }
 
 /// Enriches App Router page loader results with `params`, `searchParams`, `pathname`,

@@ -6,10 +6,9 @@ license.workspace = true
 description = "Serve Vite-built Svelte, React, and SolidJS pages from an Axum application with Bun SSR."
 
 [features]
-default = ["markdown", "typegen"]
+default = ["markdown"]
 dev = ["dep:hyper", "dep:hyper-util", "dep:http-body-util"]
 markdown = []
-quickjs = ["dep:rquickjs"]
 typegen = ["dep:ts-rs"]
 
 [dependencies]
@@ -23,7 +22,6 @@ http-body-util = { version = "0.1", optional = true }
 hyper = { version = "1", features = ["client", "http1"], optional = true }
 hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 include_dir = "0.7"
-rquickjs = { version = "0.9", features = ["loader"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

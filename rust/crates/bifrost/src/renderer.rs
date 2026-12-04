@@ -24,6 +24,7 @@ const FRAME_DONE: u8 = 3;
 const FRAME_ERROR: u8 = 4;
 const MAX_FRAME_BYTES: usize = 16 << 20;
 const RESTART_COOLDOWN: Duration = Duration::from_secs(1);
+const PERMITS_PER_WORKER: usize = 4;
 
 #[derive(Debug)]
 pub enum RenderError {
@@ -130,11 +131,11 @@ impl BunWorker {
         Ok(Self {
             idx,
             spawn: Some(spawn),
-            gate: Arc::new(Semaphore::new(1)),
+            gate: Arc::new(Semaphore::new(PERMITS_PER_WORKER)),
             state: Mutex::new(WorkerState {
                 socket,
                 _child: Some(child),
-                idle: Vec::with_capacity(4),
+                idle: Vec::with_capacity(PERMITS_PER_WORKER),
                 last_restart: None,
             }),
         })
@@ -145,11 +146,11 @@ impl BunWorker {
         Ok(Self {
             idx: 0,
             spawn: None,
-            gate: Arc::new(Semaphore::new(1)),
+            gate: Arc::new(Semaphore::new(PERMITS_PER_WORKER)),
             state: Mutex::new(WorkerState {
                 socket,
                 _child: None,
-                idle: Vec::with_capacity(4),
+                idle: Vec::with_capacity(PERMITS_PER_WORKER),
                 last_restart: None,
             }),
         })
