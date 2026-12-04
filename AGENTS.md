@@ -58,8 +58,8 @@ Do not use `[slug]`, `[...slug]`, or `(group)` folders (Go cannot import paths w
 | `layout.rs` | (Rust) Optional shared layout loader (`pub async fn load`) whose props merge into child server pages. |
 | `route.go` / `route.rs` | HTTP API handlers (`Get`, `Post`, `Put`, `Patch`, `Delete`, `Head`, `Options` in Go; lowercase in Rust). |
 | `middleware.go` / `middleware.rs` | Directory-scoped middleware wrapping all pages and APIs below it. |
-| `server.go` / `server.rs` | Root-only hooks: `Configure` (plugins/limits/logger in Go; router customization in Rust) and `Serve` / `serve`. |
-| `commands/` | (Go, project root) Optional `Run(ctx, args) (bool, error)` for one-off CLI subcommands in the same binary. |
+| `server.go` / `server.rs` | Root-only hooks: `Configure` (plugins/limits/logger in Go; `configure_builder(Builder)` for plugins/hooks/limits and `configure(Router)` in Rust) and `Serve` / `serve`. |
+| `commands/` | (Go & Rust, project root) Optional `Run(ctx, args) (bool, error)` in Go or `run(args: &[String]) -> Result<bool, ...>` (`commands/mod.rs` / `commands.rs`) in Rust for one-off CLI subcommands in the same binary. |
 | `public/` | Static files served verbatim at `/`. |
 
 ### Client Navigation & Types

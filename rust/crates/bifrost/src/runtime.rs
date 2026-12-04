@@ -1,12 +1,13 @@
 use crate::dochtml::{ASSET_PREFIX, DEV_PREFIX, Shell, escape_script_json};
 use crate::error::{Error, LoaderError};
-use crate::hooks::{Hooks, LoadEvent, RenderEvent};
+use crate::hooks::{Hooks, LoadEvent, QueueEvent, RenderEvent, ResponseEvent};
 use crate::markdown::{MarkdownMatcher, MarkdownRequested, accepts_markdown, html_to_markdown};
 use crate::protocol::{
     DEFAULT_MAX_MARKDOWN_BYTES, DocumentAttributes, FileRef, Manifest, RuntimeLimits, SCHEMA,
 };
 use crate::renderer::{
-    BunIpcRenderer, RenderError, RenderOutput, RenderRequest, Renderer, ViteDevRenderer,
+    BunIpcRenderer, QueueCallback, RenderError, RenderOutput, RenderRequest, Renderer,
+    ViteDevRenderer,
 };
 use axum::Router;
 use axum::body::Body;
@@ -52,11 +53,14 @@ pub type BoxLoader = Arc<
         + Sync,
 >;
 
+pub type CacheControlFn = Arc<dyn Fn(&Request) -> Option<String> + Send + Sync>;
+
 #[derive(Clone)]
 pub enum RouteKind {
     Server {
         loader: Option<BoxLoader>,
         cache_control: Option<String>,
+        cache_fn: Option<CacheControlFn>,
         navigation: bool,
     },
     Static,
@@ -226,12 +230,46 @@ fn serve_artifact(
     builder.body(Body::from(variant.data.clone())).unwrap()
 }
 
+struct ResponseObserver {
+    pattern: String,
+    status: u16,
+    started: Instant,
+    bytes: usize,
+    hooks: Hooks,
+    emitted: bool,
+}
+
+impl ResponseObserver {
+    fn finish(&mut self, error: Option<String>) {
+        if self.emitted {
+            return;
+        }
+        self.emitted = true;
+        self.hooks.observe_response(&ResponseEvent {
+            pattern: self.pattern.clone(),
+            status: self.status,
+            bytes: self.bytes,
+            duration: self.started.elapsed(),
+            error,
+        });
+    }
+}
+
+impl Drop for ResponseObserver {
+    fn drop(&mut self) {
+        if !self.emitted {
+            self.finish(Some("client aborted stream".to_string()));
+        }
+    }
+}
+
 /// Progressive HTTP body streaming `<preamble>`, body chunks from Bun, and `<suffix>`.
 struct StreamingPageBody {
     preamble: Option<Bytes>,
     chunks: mpsc::Receiver<Result<Bytes, RenderError>>,
     suffix: Option<Bytes>,
     done: bool,
+    observer: Option<ResponseObserver>,
 }
 
 impl HttpBody for StreamingPageBody {
@@ -243,23 +281,44 @@ impl HttpBody for StreamingPageBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         if let Some(pre) = self.preamble.take() {
+            if let Some(ref mut obs) = self.observer {
+                obs.bytes += pre.len();
+            }
             return Poll::Ready(Some(Ok(Frame::data(pre))));
         }
         if self.done {
             return Poll::Ready(None);
         }
         match self.chunks.poll_recv(cx) {
-            Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
+            Poll::Ready(Some(Ok(chunk))) => {
+                if let Some(ref mut obs) = self.observer {
+                    obs.bytes += chunk.len();
+                }
+                Poll::Ready(Some(Ok(Frame::data(chunk))))
+            }
             Poll::Ready(Some(Err(err))) => {
                 self.done = true;
-                Poll::Ready(Some(Err(std::io::Error::other(err.to_string()))))
+                let msg = err.to_string();
+                if let Some(ref mut obs) = self.observer {
+                    obs.finish(Some(msg.clone()));
+                }
+                Poll::Ready(Some(Err(std::io::Error::other(msg))))
             }
             Poll::Ready(None) => {
                 self.done = true;
-                match self.suffix.take() {
-                    Some(suf) => Poll::Ready(Some(Ok(Frame::data(suf)))),
+                let res = match self.suffix.take() {
+                    Some(suf) => {
+                        if let Some(ref mut obs) = self.observer {
+                            obs.bytes += suf.len();
+                        }
+                        Poll::Ready(Some(Ok(Frame::data(suf))))
+                    }
                     None => Poll::Ready(None),
+                };
+                if let Some(ref mut obs) = self.observer {
+                    obs.finish(None);
                 }
+                res
             }
             Poll::Pending => Poll::Pending,
         }
@@ -282,15 +341,71 @@ struct ServerRouteState {
     shell: Shell,
     loader: Option<BoxLoader>,
     cache_control: String,
+    cache_fn: Option<CacheControlFn>,
     limits: RuntimeLimits,
     hooks: Hooks,
     navigation_view: Option<String>,
     navigation_build: Option<String>,
 }
 
+enum RouteOutcome {
+    Immediate {
+        response: Response,
+        bytes: usize,
+        error: Option<String>,
+    },
+    Streamed(Response),
+}
+
 async fn handle_server_route(State(state): State<Arc<ServerRouteState>>, req: Request) -> Response {
+    let started = (!state.hooks.response_hooks.is_empty()).then(Instant::now);
+    match handle_server_route_inner(Arc::clone(&state), req, started).await {
+        RouteOutcome::Immediate {
+            response,
+            bytes,
+            error,
+        } => {
+            if let Some(t0) = started {
+                let status = response.status().as_u16();
+                let reported_bytes = if bytes > 0 {
+                    bytes
+                } else {
+                    response
+                        .headers()
+                        .get(header::CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(0)
+                };
+                state.hooks.observe_response(&ResponseEvent {
+                    pattern: state.pattern.clone(),
+                    status,
+                    bytes: reported_bytes,
+                    duration: t0.elapsed(),
+                    error,
+                });
+            }
+            response
+        }
+        RouteOutcome::Streamed(response) => response,
+    }
+}
+
+async fn handle_server_route_inner(
+    state: Arc<ServerRouteState>,
+    req: Request,
+    req_started: Option<Instant>,
+) -> RouteOutcome {
     let is_head = req.method() == Method::HEAD;
     let want_gzip = !is_head && accepts_gzip(req.headers());
+    let dynamic_cache = state
+        .cache_fn
+        .as_ref()
+        .and_then(|f| f(&req))
+        .filter(|s| !s.is_empty());
+    let effective_cache = dynamic_cache
+        .as_deref()
+        .unwrap_or(state.cache_control.as_str());
     let accept_header = req
         .headers()
         .get(header::ACCEPT)
@@ -315,7 +430,14 @@ async fn handle_server_route(State(state): State<Arc<ServerRouteState>>, req: Re
             }
             match res {
                 Ok(page) => page,
-                Err(err) => return err.into_response(),
+                Err(err) => {
+                    let msg = err.to_string();
+                    return RouteOutcome::Immediate {
+                        response: err.into_response(),
+                        bytes: 0,
+                        error: Some(msg),
+                    };
+                }
             }
         }
         None => LoadedPage {
@@ -331,7 +453,12 @@ async fn handle_server_route(State(state): State<Arc<ServerRouteState>>, req: Re
     };
 
     if loaded.props_json.len() > state.limits.max_props_bytes {
-        return render_error_response(&state, "page props exceed limit");
+        let msg = "page props exceed limit";
+        return RouteOutcome::Immediate {
+            response: render_error_response(&state, msg),
+            bytes: 0,
+            error: Some(msg.to_string()),
+        };
     }
     let safe_json = escape_script_json(&loaded.props_json);
 
@@ -341,8 +468,22 @@ async fn handle_server_route(State(state): State<Arc<ServerRouteState>>, req: Re
         head_only: is_navigation,
     };
 
+    let queue_cb: Option<QueueCallback> = if state.hooks.queue_hooks.is_empty() {
+            None
+        } else {
+            let hooks = state.hooks.clone();
+            let pattern = state.pattern.clone();
+            Some(Arc::new(move |wait, err| {
+                hooks.observe_queue(&QueueEvent {
+                    pattern: pattern.clone(),
+                    wait,
+                    error: err.map(ToString::to_string),
+                });
+            }))
+        };
+
     let render_started = (!state.hooks.render_hooks.is_empty()).then(Instant::now);
-    let render_res = state.renderer.render(render_req).await;
+    let render_res = state.renderer.render_with_queue(render_req, queue_cb).await;
     if let Some(started) = render_started {
         state.hooks.observe_render(&RenderEvent {
             pattern: state.pattern.clone(),
@@ -354,47 +495,83 @@ async fn handle_server_route(State(state): State<Arc<ServerRouteState>>, req: Re
     match render_res {
         Ok(RenderOutput::Buffered { head, body }) => {
             if head.len() > state.limits.max_head_bytes {
-                return render_error_response(&state, "renderer head exceeds limit");
+                let msg = "renderer head exceeds limit";
+                return RouteOutcome::Immediate {
+                    response: render_error_response(&state, msg),
+                    bytes: 0,
+                    error: Some(msg.to_string()),
+                };
             }
 
             if is_markdown {
                 if body.len() > DEFAULT_MAX_MARKDOWN_BYTES {
-                    return render_error_response(&state, "markdown body exceeds limit");
+                    let msg = "markdown body exceeds limit";
+                    return RouteOutcome::Immediate {
+                        response: render_error_response(&state, msg),
+                        bytes: 0,
+                        error: Some(msg.to_string()),
+                    };
                 }
                 let html_str = String::from_utf8_lossy(&body);
                 let md = match html_to_markdown(&html_str) {
                     Ok(m) => m,
-                    Err(e) => return render_error_response(&state, &e.to_string()),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        return RouteOutcome::Immediate {
+                            response: render_error_response(&state, &msg),
+                            bytes: 0,
+                            error: Some(msg),
+                        };
+                    }
                 };
-                return Response::builder()
+                let len = md.len();
+                let resp = Response::builder()
                     .status(loaded.status)
                     .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8")
-                    .header(header::CACHE_CONTROL, state.cache_control.as_str())
+                    .header(header::CACHE_CONTROL, effective_cache)
                     .header(header::VARY, "Accept")
-                    .header(header::CONTENT_LENGTH, md.len())
+                    .header(header::CONTENT_LENGTH, len)
                     .body(Body::from(md))
                     .unwrap();
+                return RouteOutcome::Immediate {
+                    response: resp,
+                    bytes: len,
+                    error: None,
+                };
             }
 
             if is_navigation {
-                return build_navigation_response(&state, &loaded, &head, &safe_json, want_gzip);
+                return RouteOutcome::Immediate {
+                    response: build_navigation_response(&state, &loaded, &head, &safe_json, want_gzip),
+                    bytes: 0,
+                    error: None,
+                };
             }
 
             let html = state
                 .shell
                 .render_buffered(&head, &body, &safe_json, &loaded.document);
-            build_encoded_response(
-                loaded.status,
-                "text/html; charset=utf-8",
-                state.cache_control.as_str(),
-                &loaded.headers,
-                html,
-                want_gzip,
-            )
+            RouteOutcome::Immediate {
+                response: build_encoded_response(
+                    loaded.status,
+                    "text/html; charset=utf-8",
+                    effective_cache,
+                    &loaded.headers,
+                    html,
+                    want_gzip,
+                ),
+                bytes: 0,
+                error: None,
+            }
         }
         Ok(RenderOutput::Stream { head, mut body }) => {
             if head.len() > state.limits.max_head_bytes {
-                return render_error_response(&state, "renderer head exceeds limit");
+                let msg = "renderer head exceeds limit";
+                return RouteOutcome::Immediate {
+                    response: render_error_response(&state, msg),
+                    bytes: 0,
+                    error: Some(msg.to_string()),
+                };
             }
 
             if is_markdown {
@@ -403,67 +580,107 @@ async fn handle_server_route(State(state): State<Arc<ServerRouteState>>, req: Re
                     match chunk {
                         Ok(bytes) => {
                             if collected.len() + bytes.len() > DEFAULT_MAX_MARKDOWN_BYTES {
-                                return render_error_response(
-                                    &state,
-                                    "markdown body exceeds limit",
-                                );
+                                let msg = "markdown body exceeds limit";
+                                return RouteOutcome::Immediate {
+                                    response: render_error_response(&state, msg),
+                                    bytes: 0,
+                                    error: Some(msg.to_string()),
+                                };
                             }
                             collected.extend_from_slice(&bytes);
                         }
-                        Err(e) => return render_error_response(&state, &e.to_string()),
+                        Err(e) => {
+                            let msg = e.to_string();
+                            return RouteOutcome::Immediate {
+                                response: render_error_response(&state, &msg),
+                                bytes: 0,
+                                error: Some(msg),
+                            };
+                        }
                     }
                 }
                 let html_str = String::from_utf8_lossy(&collected);
                 let md = match html_to_markdown(&html_str) {
                     Ok(m) => m,
-                    Err(e) => return render_error_response(&state, &e.to_string()),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        return RouteOutcome::Immediate {
+                            response: render_error_response(&state, &msg),
+                            bytes: 0,
+                            error: Some(msg),
+                        };
+                    }
                 };
-                return Response::builder()
+                let len = md.len();
+                let resp = Response::builder()
                     .status(loaded.status)
                     .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8")
-                    .header(header::CACHE_CONTROL, state.cache_control.as_str())
+                    .header(header::CACHE_CONTROL, effective_cache)
                     .header(header::VARY, "Accept")
-                    .header(header::CONTENT_LENGTH, md.len())
+                    .header(header::CONTENT_LENGTH, len)
                     .body(Body::from(md))
                     .unwrap();
+                return RouteOutcome::Immediate {
+                    response: resp,
+                    bytes: len,
+                    error: None,
+                };
             }
 
             if is_navigation {
-                return build_navigation_response(&state, &loaded, &head, &safe_json, want_gzip);
+                return RouteOutcome::Immediate {
+                    response: build_navigation_response(&state, &loaded, &head, &safe_json, want_gzip),
+                    bytes: 0,
+                    error: None,
+                };
             }
 
             let preamble = state.shell.render_preamble(&head, &loaded.document);
             let suffix = state.shell.render_suffix(&safe_json, &loaded.document);
+            let observer = req_started.map(|started| ResponseObserver {
+                pattern: state.pattern.clone(),
+                status: loaded.status.as_u16(),
+                started,
+                bytes: 0,
+                hooks: state.hooks.clone(),
+                emitted: false,
+            });
             let stream = StreamingPageBody {
                 preamble: Some(preamble),
                 chunks: body,
                 suffix: Some(suffix),
                 done: false,
+                observer,
             };
             let mut builder = Response::builder()
                 .status(loaded.status)
                 .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-                .header(header::CACHE_CONTROL, state.cache_control.as_str())
+                .header(header::CACHE_CONTROL, effective_cache)
                 .header(header::VARY, "Accept");
             if let Some(headers_mut) = builder.headers_mut() {
                 for (name, value) in &loaded.headers {
                     headers_mut.append(name, value.clone());
                 }
             }
-            builder.body(Body::new(stream)).unwrap()
+            RouteOutcome::Streamed(builder.body(Body::new(stream)).unwrap())
         }
-        Err(RenderError::Overloaded) => Response::builder()
-            .status(StatusCode::SERVICE_UNAVAILABLE)
-            .header(header::RETRY_AFTER, "1")
-            .body(Body::from("renderer busy"))
-            .unwrap(),
+        Err(RenderError::Overloaded) => RouteOutcome::Immediate {
+            response: Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header(header::RETRY_AFTER, "1")
+                .body(Body::from("renderer busy"))
+                .unwrap(),
+            bytes: b"renderer busy".len(),
+            error: Some("renderer overloaded".to_string()),
+        },
         Err(err) => {
+            let err_str = err.to_string();
             if loaded.error_fallbacks > 0 {
                 let is_dev = std::env::var("BIFROST_DEV_DIR")
                     .map(|v| !v.is_empty())
                     .unwrap_or(false);
                 let message = if is_dev {
-                    err.to_string()
+                    err_str.clone()
                 } else {
                     "Internal Server Error".to_string()
                 };
@@ -495,18 +712,26 @@ async fn handle_server_route(State(state): State<Arc<ServerRouteState>>, req: Re
                             state
                                 .shell
                                 .render_buffered(&head, &body, &err_safe, &loaded.document);
-                        return build_encoded_response(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "text/html; charset=utf-8",
-                            state.cache_control.as_str(),
-                            &HeaderMap::new(),
-                            html,
-                            want_gzip,
-                        );
+                        return RouteOutcome::Immediate {
+                            response: build_encoded_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "text/html; charset=utf-8",
+                                effective_cache,
+                                &HeaderMap::new(),
+                                html,
+                                want_gzip,
+                            ),
+                            bytes: 0,
+                            error: Some(err_str),
+                        };
                     }
                 }
             }
-            render_error_response(&state, &err.to_string())
+            RouteOutcome::Immediate {
+                response: render_error_response(&state, &err_str),
+                bytes: 0,
+                error: Some(err_str),
+            }
         }
     }
 }
@@ -633,6 +858,7 @@ async fn handle_dev_static_route(
                 chunks: body,
                 suffix: Some(state.shell.render_suffix(&safe_json, doc)),
                 done: false,
+                observer: None,
             };
             Response::builder()
                 .status(StatusCode::OK)
@@ -939,6 +1165,7 @@ pub async fn compile_runtime(
     render_queue: usize,
     limits: RuntimeLimits,
     hooks: Hooks,
+    plugin_routers: Vec<Router>,
     custom_renderer: Option<Arc<dyn Renderer>>,
 ) -> Result<Runtime, Error> {
     let dev_dir = std::env::var("BIFROST_DEV_DIR")
@@ -1119,6 +1346,7 @@ pub async fn compile_runtime(
             RouteKind::Server {
                 loader,
                 cache_control,
+                cache_fn,
                 navigation,
             } => {
                 let r = renderer.clone().ok_or_else(|| {
@@ -1139,6 +1367,7 @@ pub async fn compile_runtime(
                     loader,
                     cache_control: cache_control
                         .unwrap_or_else(|| DEFAULT_CACHE_CONTROL.to_string()),
+                    cache_fn,
                     limits,
                     hooks: hooks.clone(),
                     navigation_view: nav_view,
@@ -1320,6 +1549,10 @@ pub async fn compile_runtime(
             }
         }),
     );
+
+    for plugin_router in plugin_routers {
+        router = router.merge(plugin_router);
+    }
 
     // Build ID endpoint (long-poll in dev mode for process replacement detection)
     let build_id = Arc::new(manifest.build_id.clone());

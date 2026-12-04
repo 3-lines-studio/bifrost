@@ -23,7 +23,18 @@ try {
   const homeResp = await page.goto(`${origin}/?name=Browser`);
   assert.equal(homeResp.status(), 200);
   assert.equal(homeResp.headers()["x-bifrost-app-router"], "rust");
+  assert.equal(homeResp.headers()["x-bifrost-post-mw"], undefined);
   assert.equal(await page.title(), "Home — Rust App Router");
+
+  // Verify AppPlugin route registered via app/server.rs configure_builder
+  const pluginResp = await fetch(`${origin}/_plugin/health`);
+  assert.equal(pluginResp.status, 200);
+  assert.equal(await pluginResp.text(), "ok");
+
+  // Verify dynamic-segment middleware under app/posts/slug_/middleware.rs
+  const directPostResp = await fetch(`${origin}/posts/hello-rust`);
+  assert.equal(directPostResp.status, 200);
+  assert.equal(directPostResp.headers.get("x-bifrost-post-mw"), "dynamic");
   assert.equal(await page.locator("#layout-path").textContent(), "/");
   await page.getByRole("heading", { name: "Hello Browser" }).waitFor();
 

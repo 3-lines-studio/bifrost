@@ -35,6 +35,7 @@ struct RustPageMeta {
     has_static: bool,
     mode: String,
     cache: String,
+    has_cache_fn: bool,
     typed_props_name: String,
 }
 
@@ -42,7 +43,14 @@ struct RustPageMeta {
 struct RustServerMeta {
     file: Option<PathBuf>,
     has_configure: bool,
+    has_configure_builder: bool,
     has_serve: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RustCommandsMeta {
+    file: Option<PathBuf>,
+    is_async: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +151,11 @@ fn re_rust_pub_cache() -> &'static Regex {
     })
 }
 
+fn re_rust_pub_cache_fn() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^\s*pub\s+fn\s+cache\b").unwrap())
+}
+
 fn re_rust_pub_middleware() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?m)^\s*pub\s+(?:async\s+)?fn\s+middleware\b").unwrap())
@@ -153,9 +166,24 @@ fn re_rust_pub_configure() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?m)^\s*pub\s+fn\s+configure\b").unwrap())
 }
 
+fn re_rust_pub_configure_builder() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^\s*pub\s+fn\s+configure_builder\b").unwrap())
+}
+
 fn re_rust_pub_serve() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?m)^\s*pub\s+async\s+fn\s+serve\b").unwrap())
+}
+
+fn re_rust_pub_async_run() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^\s*pub\s+async\s+fn\s+run\b").unwrap())
+}
+
+fn re_rust_pub_sync_run() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^\s*pub\s+fn\s+run\b").unwrap())
 }
 
 fn has_rust_method(text: &str, method: &str) -> bool {
@@ -277,6 +305,12 @@ pub fn prepare_rust_app_router(
                 route.directory
             ));
         }
+        if !meta.cache.is_empty() && meta.has_cache_fn {
+            return Err(format!(
+                "bifrost: {}/page.rs exports both CACHE and cache(); keep one",
+                route.directory
+            ));
+        }
         route.has_loader = meta.has_loader;
         route.has_static = meta.has_static;
         route.mode = meta.mode.clone();
@@ -339,6 +373,7 @@ pub fn prepare_rust_app_router(
     }
 
     let server_meta = inspect_rust_server(route_root)?;
+    let commands_meta = inspect_rust_commands(project_root)?;
     write_rust_app_router_entry(
         project_root,
         &generated,
@@ -350,6 +385,7 @@ pub fn prepare_rust_app_router(
         &route_layouts,
         &rust_dirs,
         &server_meta,
+        &commands_meta,
         render_concurrency,
         render_queue,
     )?;
@@ -407,6 +443,7 @@ fn inspect_rust_page(file_path: &Path) -> Result<RustPageMeta, String> {
     if let Some(cap) = re_rust_pub_cache().captures(&text) {
         meta.cache = cap[1].to_string();
     }
+    meta.has_cache_fn = re_rust_pub_cache_fn().is_match(&text);
     if meta.has_loader
         && re_rust_derive_ts().is_match(&text)
         && let Some(cap) = re_rust_load_props_type().captures(&text)
@@ -426,8 +463,38 @@ fn inspect_rust_server(route_root: &Path) -> Result<RustServerMeta, String> {
     Ok(RustServerMeta {
         file: Some(file),
         has_configure: re_rust_pub_configure().is_match(&text),
+        has_configure_builder: re_rust_pub_configure_builder().is_match(&text),
         has_serve: re_rust_pub_serve().is_match(&text),
     })
+}
+
+fn inspect_rust_commands(project_root: &Path) -> Result<RustCommandsMeta, String> {
+    let candidates = [
+        project_root.join("commands").join("mod.rs"),
+        project_root.join("commands.rs"),
+        project_root.join("src").join("commands").join("mod.rs"),
+        project_root.join("src").join("commands.rs"),
+    ];
+    for file in candidates {
+        if !file.is_file() {
+            continue;
+        }
+        let text = fs::read_to_string(&file)
+            .map_err(|e| format!("bifrost: read {}: {e}", file.display()))?;
+        if re_rust_pub_async_run().is_match(&text) {
+            return Ok(RustCommandsMeta {
+                file: Some(file),
+                is_async: true,
+            });
+        }
+        if re_rust_pub_sync_run().is_match(&text) {
+            return Ok(RustCommandsMeta {
+                file: Some(file),
+                is_async: false,
+            });
+        }
+    }
+    Ok(RustCommandsMeta::default())
 }
 
 fn discover_routes(root: &Path, fw: Framework) -> Result<Vec<AppRoute>, String> {
@@ -914,6 +981,7 @@ fn write_rust_app_router_entry(
     route_layouts: &[Vec<usize>],
     rust_dirs: &[RustDir],
     server_meta: &RustServerMeta,
+    commands_meta: &RustCommandsMeta,
     render_concurrency: usize,
     render_queue: usize,
 ) -> Result<(), String> {
@@ -952,15 +1020,32 @@ fn write_rust_app_router_entry(
         }
     }
     if let Some(ref sf) = server_meta.file
-        && (server_meta.has_configure || server_meta.has_serve)
+        && (server_meta.has_configure || server_meta.has_configure_builder || server_meta.has_serve)
     {
         out.push_str(&format!(
             "#[allow(dead_code)]\n#[path = {}]\nmod __bifrost_server;\n",
             js_quote(&sf.to_string_lossy())
         ));
     }
+    if let Some(ref cf) = commands_meta.file {
+        out.push_str(&format!(
+            "#[allow(dead_code)]\n#[path = {}]\nmod __bifrost_commands;\n",
+            js_quote(&cf.to_string_lossy())
+        ));
+    }
 
     out.push_str("\n#[tokio::main]\nasync fn main() -> Result<(), Box<dyn std::error::Error>> {\n");
+    if commands_meta.file.is_some() {
+        let await_suffix = if commands_meta.is_async { ".await" } else { "" };
+        out.push_str("    let __bifrost_args: Vec<String> = std::env::args().skip(1).collect();\n");
+        out.push_str("    if !bifrost::building() && !__bifrost_args.is_empty() {\n");
+        out.push_str(&format!(
+            "        if __bifrost_commands::run(&__bifrost_args){await_suffix}? {{\n"
+        ));
+        out.push_str("            return Ok(());\n");
+        out.push_str("        }\n");
+        out.push_str("    }\n");
+    }
     out.push_str(&format!(
         "    let mut builder = bifrost::Bifrost::builder()\n        .framework({})\n        .source_root({})\n        .assets(&BIFROST_ASSETS);\n",
         js_quote(fw.name()),
@@ -1113,6 +1198,10 @@ fn write_rust_app_router_entry(
                 "    builder = builder.with_cache({});\n",
                 js_quote(&page_metas[i].cache)
             ));
+        } else if page_metas[i].has_cache_fn {
+            out.push_str(&format!(
+                "    builder = builder.with_cache_fn(__bifrost_page_{i}::cache);\n"
+            ));
         }
         if !page_metas[i].typed_props_name.is_empty() {
             out.push_str(&format!(
@@ -1122,6 +1211,9 @@ fn write_rust_app_router_entry(
         }
     }
 
+    if server_meta.has_configure_builder {
+        out.push_str("    builder = __bifrost_server::configure_builder(builder);\n");
+    }
     out.push_str("\n    let app = builder.build().await?;\n");
     out.push_str("    if bifrost::building() {\n        return Ok(());\n    }\n\n");
     out.push_str("    let mut router = axum::Router::new()\n");
@@ -1155,14 +1247,10 @@ fn write_rust_app_router_entry(
                 "    router = router.layer(axum::middleware::from_fn(__bifrost_mw_{i}::middleware));\n"
             ));
         } else {
-            let axum_pat = rust_axum_pattern(&dir.pattern);
-            let prefix = axum_pat.trim_end_matches('/');
             out.push_str("    router = router.layer(axum::middleware::from_fn(|req: axum::extract::Request, next: axum::middleware::Next| async move {\n");
-            out.push_str("        let p = req.uri().path();\n");
             out.push_str(&format!(
-                "        if p == {} || p.starts_with({}) {{\n",
-                js_quote(prefix),
-                js_quote(&format!("{prefix}/"))
+                "        if bifrost::app_router::matches_scope(req.uri().path(), {}) {{\n",
+                js_quote(&dir.pattern)
             ));
             out.push_str(&format!(
                 "            __bifrost_mw_{i}::middleware(req, next).await\n"

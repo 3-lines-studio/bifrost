@@ -556,4 +556,117 @@ mod tests {
         assert!(parse_oci_copy("").is_err());
         assert!(parse_oci_copy("a:").is_err());
     }
+
+    #[test]
+    fn prepare_rust_app_router_wires_commands_configure_builder_cache_fn_and_dynamic_middleware() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bifrost-cli-codegen-test-{}-1",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let app = tmp.join("app");
+        std::fs::create_dir_all(app.join("posts/slug_")).unwrap();
+        std::fs::create_dir_all(tmp.join("commands")).unwrap();
+        std::fs::write(
+            tmp.join("package.json"),
+            r#"{"dependencies":{"svelte":"^5.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(app.join("page.svelte"), "<main>Home</main>\n").unwrap();
+        std::fs::write(
+            app.join("page.rs"),
+            "pub fn cache(_req: &axum::extract::Request) -> Option<String> { Some(\"public, max-age=60\".into()) }\n",
+        )
+        .unwrap();
+        std::fs::write(app.join("posts/slug_/page.svelte"), "<main>Post</main>\n").unwrap();
+        std::fs::write(
+            app.join("posts/slug_/middleware.rs"),
+            "pub async fn middleware(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response { next.run(req).await }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("server.rs"),
+            "pub fn configure_builder(b: bifrost::Builder) -> bifrost::Builder { b }\npub fn configure(r: axum::Router) -> axum::Router { r }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("commands/mod.rs"),
+            "pub async fn run(_args: &[String]) -> Result<bool, Box<dyn std::error::Error>> { Ok(false) }\n",
+        )
+        .unwrap();
+
+        let prepared = prepare_rust_app_router(&tmp, &app, 0, 0).unwrap();
+        assert!(prepared.output.ends_with(".bifrost/app/build"));
+
+        let generated = std::fs::read_to_string(tmp.join(".bifrost/app/app_router.rs")).unwrap();
+        let cmd_pos = generated
+            .find("__bifrost_commands::run(&__bifrost_args).await?")
+            .expect("commands::run call missing");
+        let builder_pos = generated
+            .find("bifrost::Bifrost::builder()")
+            .expect("builder call missing");
+        assert!(
+            cmd_pos < builder_pos,
+            "commands::run must execute before Bifrost::builder()"
+        );
+        assert!(generated.contains("if !bifrost::building() && !__bifrost_args.is_empty()"));
+
+        let cfg_builder_pos = generated
+            .find("builder = __bifrost_server::configure_builder(builder);")
+            .expect("configure_builder call missing");
+        let build_pos = generated
+            .find("let app = builder.build().await?;")
+            .expect("builder.build() call missing");
+        assert!(
+            cfg_builder_pos < build_pos,
+            "configure_builder must run before builder.build()"
+        );
+        assert!(generated.contains("router = __bifrost_server::configure(router);"));
+        assert!(generated.contains("builder = builder.with_cache_fn(__bifrost_page_1::cache);"));
+        assert!(
+            generated.contains(
+                r#"bifrost::app_router::matches_scope(req.uri().path(), "/posts/{slug}")"#
+            )
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn prepare_rust_app_router_supports_sync_commands_and_rejects_dual_cache() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bifrost-cli-codegen-test-{}-2",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let app = tmp.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(
+            tmp.join("package.json"),
+            r#"{"dependencies":{"svelte":"^5.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(app.join("page.svelte"), "<main>Home</main>\n").unwrap();
+        std::fs::write(
+            tmp.join("commands.rs"),
+            "pub fn run(_args: &[String]) -> Result<bool, Box<dyn std::error::Error>> { Ok(true) }\n",
+        )
+        .unwrap();
+
+        prepare_rust_app_router(&tmp, &app, 0, 0).unwrap();
+        let generated = std::fs::read_to_string(tmp.join(".bifrost/app/app_router.rs")).unwrap();
+        assert!(generated.contains("if __bifrost_commands::run(&__bifrost_args)? {"));
+        assert!(!generated.contains("__bifrost_commands::run(&__bifrost_args).await?"));
+
+        // Exporting both CACHE const and cache() fn must fail clearly
+        std::fs::write(
+            app.join("page.rs"),
+            "pub const CACHE: &str = \"public\";\npub fn cache(_req: &axum::extract::Request) -> Option<String> { None }\n",
+        )
+        .unwrap();
+        let err = prepare_rust_app_router(&tmp, &app, 0, 0).unwrap_err();
+        assert!(err.contains("exports both CACHE and cache()"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

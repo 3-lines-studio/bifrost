@@ -4,7 +4,8 @@ use axum::http::{HeaderValue, Request, StatusCode, header};
 use axum::middleware;
 use axum::routing::get;
 use bifrost::{
-    Bifrost, BunIpcRenderer, PageData, RenderError, RenderOutput, RenderRequest, Renderer,
+    AppPlugin, AppRegistry, Bifrost, BunIpcRenderer, Error, PageData, RenderError, RenderOutput,
+    RenderRequest, Renderer,
 };
 use bytes::Bytes;
 use http_body_util::BodyExt;
@@ -325,4 +326,180 @@ async fn shared_socket_attach_speaks_framed_protocol_and_streams_multi_chunk() {
 
     server.abort();
     let _ = std::fs::remove_file(&sock);
+}
+
+struct MetricsPlugin {
+    name: &'static str,
+    queue_calls: Arc<AtomicUsize>,
+    response_bytes: Arc<AtomicUsize>,
+    response_status: Arc<AtomicUsize>,
+}
+
+impl AppPlugin for MetricsPlugin {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn register(&self, registry: &mut AppRegistry) -> Result<(), Error> {
+        let qc = Arc::clone(&self.queue_calls);
+        let rb = Arc::clone(&self.response_bytes);
+        let rs = Arc::clone(&self.response_status);
+        registry
+            .on_queue(move |_ev| {
+                qc.fetch_add(1, Ordering::SeqCst);
+            })
+            .on_response(move |ev| {
+                rb.store(ev.bytes, Ordering::SeqCst);
+                rs.store(ev.status as usize, Ordering::SeqCst);
+            })
+            .merge_router(Router::new().route("/_plugin/ping", get(|| async { "pong" })));
+        registry.asset_headers(|headers, _is_public| {
+            headers.insert("x-plugin-asset", HeaderValue::from_static("yes"));
+        })?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn app_plugin_queue_response_hooks_and_validation() {
+    let queue_calls = Arc::new(AtomicUsize::new(0));
+    let response_bytes = Arc::new(AtomicUsize::new(0));
+    let response_status = Arc::new(AtomicUsize::new(0));
+
+    let app = Bifrost::builder()
+        .framework("svelte")
+        .assets(manifest_dir_for_single_server_route())
+        .renderer(Arc::new(MockRenderer {
+            mode: MockMode::Stream,
+        }))
+        .use_plugin(MetricsPlugin {
+            name: "metrics",
+            queue_calls: Arc::clone(&queue_calls),
+            response_bytes: Arc::clone(&response_bytes),
+            response_status: Arc::clone(&response_status),
+        })
+        .server("/", "pages/home.svelte", |_req| async {
+            Ok(PageData::new(SimpleProps { hello: "plugin" }))
+        })
+        .build()
+        .await
+        .unwrap();
+
+    let router = app.router();
+
+    // Plugin-merged route works
+    let ping = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/_plugin/ping")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ping.status(), StatusCode::OK);
+    let ping_body = ping.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&ping_body[..], b"pong");
+
+    // Asset header from plugin applies
+    let asset = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/_bifrost/dist/app.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(asset.headers().get("x-plugin-asset").unwrap(), "yes");
+
+    // Streaming SSR fires queue + response hooks with exact streamed bytes
+    let page = router
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let body = page.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(queue_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(response_status.load(Ordering::SeqCst), 200);
+    assert_eq!(response_bytes.load(Ordering::SeqCst), body.len());
+
+    // Duplicate plugin name is rejected
+    let dup = Bifrost::builder()
+        .framework("svelte")
+        .assets(manifest_dir_for_single_server_route())
+        .renderer(Arc::new(MockRenderer {
+            mode: MockMode::Stream,
+        }))
+        .use_plugin(MetricsPlugin {
+            name: "dup",
+            queue_calls: Arc::new(AtomicUsize::new(0)),
+            response_bytes: Arc::new(AtomicUsize::new(0)),
+            response_status: Arc::new(AtomicUsize::new(0)),
+        })
+        .use_plugin(MetricsPlugin {
+            name: "dup",
+            queue_calls: Arc::new(AtomicUsize::new(0)),
+            response_bytes: Arc::new(AtomicUsize::new(0)),
+            response_status: Arc::new(AtomicUsize::new(0)),
+        })
+        .server("/", "pages/home.svelte", |_req| async {
+            Ok(PageData::new(SimpleProps { hello: "dup" }))
+        })
+        .build()
+        .await;
+    assert!(dup.is_err());
+}
+
+#[tokio::test]
+async fn dynamic_cache_fn_overrides_cache_control_per_request() {
+    let app = Bifrost::builder()
+        .framework("svelte")
+        .assets(manifest_dir_for_single_server_route())
+        .renderer(Arc::new(MockRenderer {
+            mode: MockMode::Stream,
+        }))
+        .server("/", "pages/home.svelte", |_req| async {
+            Ok(PageData::new(SimpleProps { hello: "cache" }))
+        })
+        .with_cache("public, max-age=10")
+        .with_cache_fn(|req| {
+            if req.headers().contains_key("x-private") {
+                Some("private, no-store".to_string())
+            } else {
+                None
+            }
+        })
+        .build()
+        .await
+        .unwrap();
+
+    let router = app.router();
+
+    let public_resp = router
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        public_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+        "public, max-age=10"
+    );
+
+    let private_resp = router
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header("x-private", "1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        private_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+        "private, no-store"
+    );
 }

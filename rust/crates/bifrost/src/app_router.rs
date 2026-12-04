@@ -411,9 +411,64 @@ pub fn enrich_static_pages(pages: Vec<StaticPage>) -> Result<Vec<StaticPage>, Er
     Ok(out)
 }
 
+/// Matches a request pathname against an App Router middleware directory scope,
+/// supporting static prefixes (`/admin`), dynamic segments (`/posts/{slug}`),
+/// and catch-all segments (`/docs/{slug...}`).
+pub fn matches_scope(path: &str, scope_pattern: &str) -> bool {
+    let trimmed_scope = scope_pattern.strip_suffix("{$}").unwrap_or(scope_pattern);
+    let scope_segs: Vec<&str> = trimmed_scope.split('/').filter(|s| !s.is_empty()).collect();
+    if scope_segs.is_empty() {
+        return true;
+    }
+    let path_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    for (i, seg) in scope_segs.iter().enumerate() {
+        if seg.starts_with('{') && seg.ends_with("...}") {
+            return i < path_segs.len();
+        }
+        let Some(actual) = path_segs.get(i) else {
+            return false;
+        };
+        if seg.starts_with('{') && seg.ends_with('}') {
+            continue;
+        }
+        if *actual != *seg {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_scope_handles_static_dynamic_and_catch_all() {
+        assert!(matches_scope("/", "/"));
+        assert!(matches_scope("/anything/here", "/"));
+        assert!(matches_scope("/admin", "/admin"));
+        assert!(matches_scope("/admin/users", "/admin"));
+        assert!(!matches_scope("/administrator", "/admin"));
+        assert!(!matches_scope("/", "/admin"));
+
+        assert!(matches_scope("/posts/hello", "/posts/{slug}"));
+        assert!(matches_scope("/posts/hello/comments", "/posts/{slug}"));
+        assert!(!matches_scope("/posts", "/posts/{slug}"));
+        assert!(!matches_scope("/posts/", "/posts/{slug}"));
+
+        assert!(matches_scope(
+            "/orgs/acme/projects/web/settings",
+            "/orgs/{org}/projects/{id}"
+        ));
+        assert!(!matches_scope(
+            "/orgs/acme/other/web",
+            "/orgs/{org}/projects/{id}"
+        ));
+
+        assert!(matches_scope("/docs/intro", "/docs/{slug...}"));
+        assert!(matches_scope("/docs/a/b/c", "/docs/{slug...}"));
+        assert!(!matches_scope("/docs", "/docs/{slug...}"));
+    }
 
     #[test]
     fn enrich_props_json_splices_single_pass() {

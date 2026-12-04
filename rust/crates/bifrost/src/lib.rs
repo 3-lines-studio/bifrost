@@ -25,7 +25,8 @@ pub mod typegen;
 pub use dochtml::Document;
 pub use error::{Error, LoaderError};
 pub use hooks::{
-    AssetHeaderHook, ErrorHandler, Hooks, LoadEvent, LoadHook, RenderEvent, RenderHook,
+    AppPlugin, AppRegistry, AssetHeaderHook, ErrorHandler, Hooks, LoadEvent, LoadHook, QueueEvent,
+    QueueHook, RenderEvent, RenderHook, ResponseEvent, ResponseHook,
 };
 pub use include_dir::Dir;
 pub use phase::building;
@@ -41,7 +42,7 @@ use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode};
 use markdown::ResolveMarkdown;
 use protocol::{GeneratedPage, RouteSpec, make_build_spec};
-use runtime::{BoxLoader, LoadedPage, RouteDecl, RouteKind, Runtime};
+use runtime::{BoxLoader, CacheControlFn, LoadedPage, RouteDecl, RouteKind, Runtime};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -144,6 +145,7 @@ pub struct Builder {
     render_queue: usize,
     limits: Limits,
     hooks: Hooks,
+    plugins: Vec<Box<dyn AppPlugin>>,
     custom_renderer: Option<Arc<dyn Renderer>>,
 }
 
@@ -164,6 +166,7 @@ impl Builder {
             render_queue: 64,
             limits: Limits::default(),
             hooks: Hooks::default(),
+            plugins: Vec::new(),
             custom_renderer: None,
         }
     }
@@ -214,12 +217,36 @@ impl Builder {
         self
     }
 
+    /// Registers an observability hook invoked after renderer queue admission completes.
+    pub fn on_queue<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(&QueueEvent) + Send + Sync + 'static,
+    {
+        self.hooks.queue_hooks.push(Arc::new(hook));
+        self
+    }
+
     /// Registers an observability hook invoked after each SSR renderer call completes.
     pub fn on_render<F>(mut self, hook: F) -> Self
     where
         F: Fn(&RenderEvent) + Send + Sync + 'static,
     {
         self.hooks.render_hooks.push(Arc::new(hook));
+        self
+    }
+
+    /// Registers an observability hook invoked after each Server page response completes.
+    pub fn on_response<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(&ResponseEvent) + Send + Sync + 'static,
+    {
+        self.hooks.response_hooks.push(Arc::new(hook));
+        self
+    }
+
+    /// Registers an [`AppPlugin`] whose hooks and routers are applied during [`Builder::build`].
+    pub fn use_plugin<P: AppPlugin + 'static>(mut self, plugin: P) -> Self {
+        self.plugins.push(Box::new(plugin));
         self
     }
 
@@ -266,6 +293,7 @@ impl Builder {
             kind: RouteKind::Server {
                 loader: Some(boxed),
                 cache_control: None,
+                cache_fn: None,
                 navigation: false,
             },
             generator: None,
@@ -294,6 +322,7 @@ impl Builder {
             kind: RouteKind::Server {
                 loader: Some(boxed),
                 cache_control: None,
+                cache_fn: None,
                 navigation: false,
             },
             generator: None,
@@ -316,6 +345,7 @@ impl Builder {
             kind: RouteKind::Server {
                 loader: Some(loader),
                 cache_control: None,
+                cache_fn: None,
                 navigation: false,
             },
             generator: None,
@@ -332,6 +362,7 @@ impl Builder {
             kind: RouteKind::Server {
                 loader: None,
                 cache_control: None,
+                cache_fn: None,
                 navigation: false,
             },
             generator: None,
@@ -409,6 +440,23 @@ impl Builder {
             } = last.kind
         {
             *cache_control = Some(value.into());
+        }
+        self
+    }
+
+    /// Sets a per-request dynamic `Cache-Control` resolver on the most recently added Server route.
+    /// Returning `None` or an empty string falls back to the route's static/default `Cache-Control`.
+    pub fn with_cache_fn<F>(mut self, resolver: F) -> Self
+    where
+        F: Fn(&Request) -> Option<String> + Send + Sync + 'static,
+    {
+        let boxed: CacheControlFn = Arc::new(resolver);
+        if let Some(last) = self.routes.last_mut()
+            && let RouteKind::Server {
+                ref mut cache_fn, ..
+            } = last.kind
+        {
+            *cache_fn = Some(boxed);
         }
         self
     }
@@ -522,6 +570,23 @@ impl Builder {
             })
             .collect();
 
+        let mut registry = AppRegistry::new(self.hooks);
+        let mut plugin_names = HashSet::with_capacity(self.plugins.len());
+        for plugin in &self.plugins {
+            let name = plugin.name().trim();
+            if name.is_empty() {
+                return Err(Error::new("plugin name is required"));
+            }
+            if !plugin_names.insert(name.to_string()) {
+                return Err(Error::new(format!("duplicate plugin {name:?}")));
+            }
+            plugin
+                .register(&mut registry)
+                .map_err(|e| Error::new(format!("plugin {name:?}: {e}")))?;
+        }
+        let hooks = registry.hooks;
+        let plugin_routers = registry.routers;
+
         let runtime = runtime::compile_runtime(
             assets,
             &self.framework,
@@ -530,7 +595,8 @@ impl Builder {
             self.render_concurrency,
             self.render_queue,
             self.limits,
-            self.hooks,
+            hooks,
+            plugin_routers,
             self.custom_renderer,
         )
         .await?;

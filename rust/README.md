@@ -96,10 +96,11 @@ File reference:
   - `pub async fn load(req: axum::extract::Request) -> Result<bifrost::PageData<T>, bifrost::LoaderError>`
   - `pub async fn static_pages() -> Result<Vec<bifrost::StaticPage>, bifrost::Error>`
   - `pub const MODE: &str = "static" | "client" | "server";`
-  - `pub const CACHE: &str = "public, s-maxage=60";`
+  - `pub const CACHE: &str = "public, s-maxage=60";` or `pub fn cache(req: &axum::extract::Request) -> Option<String>`
 - `app/**/route.rs` — Axum API handlers (`pub async fn get|post|put|patch|delete|head|options`)
-- `app/**/middleware.rs` — directory-scoped Axum middleware (`pub async fn middleware(req: Request, next: Next) -> Response`)
-- `app/server.rs` — optional root hooks: `pub fn configure(router: axum::Router) -> axum::Router` and/or `pub async fn serve(router: axum::Router) -> Result<(), Box<dyn std::error::Error>>`
+- `app/**/middleware.rs` — directory-scoped Axum middleware (`pub async fn middleware(req: Request, next: Next) -> Response`), supporting static, dynamic (`slug_/`), and catch-all (`slug__/`) subtrees
+- `app/server.rs` — optional root hooks: `pub fn configure_builder(builder: bifrost::Builder) -> bifrost::Builder` (hooks, `AppPlugin`s, limits, custom renderer), `pub fn configure(router: axum::Router) -> axum::Router`, and/or `pub async fn serve(router: axum::Router) -> Result<(), Box<dyn std::error::Error>>`
+- `commands/mod.rs` (or `commands.rs` / `src/commands.rs`) — optional one-off CLI subcommands (`pub async fn run(args: &[String]) -> Result<bool, Box<dyn std::error::Error>>` or sync `pub fn run`) executed before starting Bun or the HTTP server
 - `app/**/not-found.svelte` & `app/**/error.svelte` — 404 and error boundaries
 - Dynamic segments use `slug_/` (`/{slug}`), catch-all segments use `slug__/` (`/{slug...}`), route groups use `group~/`, and private folders use `_name/`, matching Bifrost Go.
 - `bifrost build`, `dev`, and `routes` emit `.bifrost/types.d.ts` with typed route params and `PageProps` derived from your `page.rs` / `layout.rs` structs.

@@ -55,6 +55,9 @@ pub enum RenderOutput {
     },
 }
 
+/// Callback invoked when renderer queue admission finishes or rejects on overload.
+pub type QueueCallback = Arc<dyn Fn(Duration, Option<&str>) + Send + Sync>;
+
 /// Core SSR engine interface. Production uses [`BunIpcRenderer`], development
 /// uses [`ViteDevRenderer`], and future engines (e.g. in-process V8/QuickJS)
 /// can plug behind the same trait without changing HTTP handlers.
@@ -63,6 +66,25 @@ pub trait Renderer: Send + Sync {
         &'a self,
         req: RenderRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<RenderOutput, RenderError>> + Send + 'a>>;
+
+    /// Renders a request while reporting renderer queue admission timing and errors.
+    /// The default implementation delegates to [`Renderer::render`] with zero wait.
+    fn render_with_queue<'a>(
+        &'a self,
+        req: RenderRequest<'a>,
+        on_queue: Option<QueueCallback>,
+    ) -> Pin<Box<dyn Future<Output = Result<RenderOutput, RenderError>> + Send + 'a>> {
+        Box::pin(async move {
+            let res = self.render(req).await;
+            if let Some(cb) = on_queue {
+                match &res {
+                    Err(RenderError::Overloaded) => cb(Duration::ZERO, Some("renderer overloaded")),
+                    _ => cb(Duration::ZERO, None),
+                }
+            }
+            res
+        })
+    }
 
     fn health<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<(), RenderError>> + Send + 'a>>;
 }
@@ -535,14 +557,43 @@ impl Renderer for BunIpcRenderer {
         &'a self,
         req: RenderRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<RenderOutput, RenderError>> + Send + 'a>> {
+        self.render_with_queue(req, None)
+    }
+
+    fn render_with_queue<'a>(
+        &'a self,
+        req: RenderRequest<'a>,
+        on_queue: Option<QueueCallback>,
+    ) -> Pin<Box<dyn Future<Output = Result<RenderOutput, RenderError>> + Send + 'a>> {
         Box::pin(async move {
             // Bounded wait up to `queue_wait` (default 2s) before returning Overloaded (503).
+            let q_start = on_queue.as_ref().map(|_| Instant::now());
             let _q_permit = match self.queue_gate.try_acquire() {
-                Ok(permit) => permit,
-                Err(_) => tokio::time::timeout(self.queue_wait, self.queue_gate.acquire())
+                Ok(permit) => {
+                    if let Some(cb) = on_queue {
+                        cb(q_start.map(|s| s.elapsed()).unwrap_or_default(), None);
+                    }
+                    permit
+                }
+                Err(_) => match tokio::time::timeout(self.queue_wait, self.queue_gate.acquire())
                     .await
-                    .map_err(|_| RenderError::Overloaded)?
-                    .map_err(|_| RenderError::Overloaded)?,
+                {
+                    Ok(Ok(permit)) => {
+                        if let Some(cb) = on_queue {
+                            cb(q_start.map(|s| s.elapsed()).unwrap_or_default(), None);
+                        }
+                        permit
+                    }
+                    _ => {
+                        if let Some(cb) = on_queue {
+                            cb(
+                                q_start.map(|s| s.elapsed()).unwrap_or_default(),
+                                Some("renderer overloaded"),
+                            );
+                        }
+                        return Err(RenderError::Overloaded);
+                    }
+                },
             };
             let encoded = encode_framed_request(&req)?;
             let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.workers.len();
