@@ -234,11 +234,24 @@ fn cargo_build_binary_with_features(
         args.push(&joined_features);
     }
 
-    let mut child = Command::new("cargo")
-        .args(&args)
+    let mut cmd = Command::new("cargo");
+    cmd.args(&args)
         .current_dir(crate_dir)
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    // Auto-use mold or lld in local Linux dev builds for faster incremental relinking.
+    if !release
+        && !is_cross
+        && cfg!(target_os = "linux")
+        && std::env::var_os("RUSTFLAGS").is_none()
+    {
+        if which("mold").is_some() {
+            cmd.env("RUSTFLAGS", "-C link-arg=-fuse-ld=mold");
+        } else if which("lld").is_some() || which("ld.lld").is_some() {
+            cmd.env("RUSTFLAGS", "-C link-arg=-fuse-ld=lld");
+        }
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("bifrost: start cargo build: {e}"))?;
 

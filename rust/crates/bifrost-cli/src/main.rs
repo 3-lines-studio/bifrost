@@ -725,6 +725,30 @@ mod tests {
         assert!(generated.contains("__bifrost_page_1::load(page_ctx);"));
         assert!(!generated.contains("__bifrost_page_1::load(page_ctx).await"));
 
+        // Co-located form action in page.rs wires POST on the same route
+        std::fs::write(
+            app.join("page.rs"),
+            "use bifrost::prelude::*;\n#[derive(Serialize)]\npub struct Props { pub name: String }\npub fn load(ctx: Ctx) -> LoaderResult<Props> { Ok(Props { name: ctx.query(\"name\").unwrap_or_default().into() }) }\npub async fn action(_ctx: Ctx) -> impl IntoResponse { Redirect::to(\"/\") }\n",
+        )
+        .unwrap();
+        let prepared2 = prepare_rust_app_router(&tmp, &app, 0, 0).unwrap();
+        assert!(
+            prepared2
+                .rows
+                .iter()
+                .any(|r| r.kind == "action" && r.pattern == "POST /{$}")
+        );
+        let generated2 = std::fs::read_to_string(tmp.join(".bifrost/app/app_router.rs")).unwrap();
+        assert!(
+            generated2.contains(".route(\"/\", bifrost::axum::routing::post(__bifrost_page_1::action))")
+        );
+
+        // Conflicting post in route.rs must be rejected clearly
+        std::fs::write(app.join("route.rs"), "pub async fn post() -> &'static str { \"ok\" }\n")
+            .unwrap();
+        let conflict = prepare_rust_app_router(&tmp, &app, 0, 0).unwrap_err();
+        assert!(conflict.contains("conflicts with action()"));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -81,8 +81,9 @@ File reference:
 - `app/layout.svelte` (or `layout.tsx`) — shared nested layouts (state preserved across client navigations via `virtual:bifrost/navigation`)
 - `app/**/layout.rs` — optional Rust layout loader (`pub async fn load(ctx: Ctx) -> LoaderResult<T>` or `Request`), whose props merge down into every server-rendered page below it
 - `app/**/page.svelte` (or `page.tsx`) — route view (`<svelte:head>`, `export const metadata`, or `export function generateMetadata(props)`)
-- `app/**/page.rs` — optional Rust loader / static generator / mode / cache:
+- `app/**/page.rs` — optional Rust loader / form action / static generator / mode / cache:
   - `pub (async) fn load(ctx: Ctx) -> LoaderResult<T>` (or `PageData<T>`, or `axum::extract::Request`)
+  - `pub async fn action(ctx: Ctx, Form(input): Form<T>) -> impl IntoResponse` — co-located `POST` handler for `<Form method="post">` on the same route URL
   - `pub async fn static_pages() -> Result<Vec<bifrost::StaticPage>, bifrost::Error>`
   - `pub const MODE: &str = "static" | "client" | "server";`
   - `pub const CACHE: &str = "public, s-maxage=60";` or `pub fn cache(req: &axum::extract::Request) -> Option<String>`

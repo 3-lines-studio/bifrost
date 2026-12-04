@@ -115,13 +115,10 @@ impl IdleTracker {
     async fn wait_for_idle(&self, timeout: Duration) {
         loop {
             let sleep = tokio::time::sleep(timeout);
-            tokio::select! {
-                _ = sleep => {
-                    if self.in_flight.load(Ordering::Relaxed) == 0 {
-                        return;
-                    }
-                }
-                _ = self.activity.notified() => {}
+            let notified = self.activity.notified();
+            let timed_out = race_two(sleep, notified).await;
+            if timed_out && self.in_flight.load(Ordering::Relaxed) == 0 {
+                return;
             }
         }
     }
@@ -198,11 +195,9 @@ where
         };
         axum::serve(listener, tracked.into_make_service())
             .with_graceful_shutdown(async move {
-                tokio::select! {
-                    _ = shutdown_signal() => {}
-                    _ = tracker.wait_for_idle(timeout) => {
-                        eprintln!("bifrost idle timeout reached; shutting down");
-                    }
+                let is_idle = !race_two(shutdown_signal(), tracker.wait_for_idle(timeout)).await;
+                if is_idle {
+                    eprintln!("bifrost idle timeout reached; shutting down");
                 }
             })
             .await?;
@@ -229,10 +224,23 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
 
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
-    }
+    let _ = race_two(ctrl_c, terminate).await;
+}
+
+/// Polls two futures concurrently and returns `true` if `a` finished first or `false` if `b` did.
+async fn race_two<A: Future, B: Future>(a: A, b: B) -> bool {
+    let mut a = std::pin::pin!(a);
+    let mut b = std::pin::pin!(b);
+    std::future::poll_fn(|cx| {
+        if a.as_mut().poll(cx).is_ready() {
+            Poll::Ready(true)
+        } else if b.as_mut().poll(cx).is_ready() {
+            Poll::Ready(false)
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
 }
 
 #[cfg(test)]

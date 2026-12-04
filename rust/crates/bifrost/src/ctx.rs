@@ -3,9 +3,12 @@
 use crate::dochtml::Document;
 use crate::error::LoaderError;
 use crate::PageData;
+use axum::extract::{FromRequestParts, Path};
+use axum::http::request::Parts;
 use axum::http::{Extensions, HeaderMap, Method, Uri};
 use serde::Serialize;
 use std::collections::HashMap;
+use std::convert::Infallible;
 
 /// Ergonomic result alias for App Router loaders (`Result<T, LoaderError>`).
 pub type LoaderResult<T> = Result<T, LoaderError>;
@@ -99,6 +102,28 @@ impl Ctx {
     }
 }
 
+impl<S: Send + Sync> FromRequestParts<S> for Ctx {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let params = Path::<HashMap<String, String>>::from_request_parts(parts, state)
+            .await
+            .map(|Path(m)| m)
+            .unwrap_or_default();
+        let pathname = parts.uri.path().to_string();
+        let query = parse_query_map(parts.uri.query());
+        Ok(Self {
+            pathname,
+            method: parts.method.clone(),
+            uri: parts.uri.clone(),
+            headers: parts.headers.clone(),
+            extensions: parts.extensions.clone(),
+            params,
+            query,
+        })
+    }
+}
+
 fn parse_query_map(raw: Option<&str>) -> HashMap<String, Vec<String>> {
     let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
     let Some(query) = raw else {
@@ -176,10 +201,10 @@ pub mod prelude {
     pub use crate::{Document, Error, LoaderError, PageData, StaticPage};
     #[cfg(feature = "typegen")]
     pub use crate::TS;
-    pub use axum::extract::{Extension, Path, Query, Request};
+    pub use axum::extract::{Extension, Form, Path, Query, Request};
     pub use axum::http::{HeaderMap, HeaderValue, StatusCode};
     pub use axum::middleware::Next;
-    pub use axum::response::{IntoResponse, Response};
+    pub use axum::response::{IntoResponse, Redirect, Response};
     pub use axum::{Json, RequestExt, Router};
     pub use serde::{Deserialize, Serialize};
     pub use serde_json::{Value, json};

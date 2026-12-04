@@ -169,7 +169,7 @@ fn rust_svelte_app_router_scaffold(crate_name: &str) -> BTreeMap<String, String>
     files.insert(
         "Cargo.toml".into(),
         format!(
-            "[workspace]\n\n[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nbifrost = {{ git = \"https://github.com/3-lines-studio/bifrost\", package = \"bifrost\" }}\nserde = {{ version = \"1\", features = [\"derive\"] }}\n\n[profile.release]\nopt-level = 3\nlto = \"thin\"\ncodegen-units = 1\nstrip = true\npanic = \"abort\"\n"
+            "[workspace]\n\n[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nbifrost = {{ git = \"https://github.com/3-lines-studio/bifrost\", package = \"bifrost\" }}\nserde = {{ version = \"1\", features = [\"derive\"] }}\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n[profile.dev.package.\"*\"]\ndebug = false\n\n[profile.release]\nopt-level = 3\nlto = \"thin\"\ncodegen-units = 1\nstrip = true\npanic = \"abort\"\n"
         ),
     );
     files.insert(

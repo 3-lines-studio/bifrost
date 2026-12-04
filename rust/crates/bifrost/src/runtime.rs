@@ -29,7 +29,6 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use include_dir::Dir;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::{Read, Write};
@@ -1446,7 +1445,7 @@ fn verify_file_ref(assets: &Dir<'_>, file: &FileRef) -> Result<(), Error> {
     let embedded = assets
         .get_file(&file.path)
         .ok_or_else(|| Error::new(format!("missing artifact {}", file.path)))?;
-    let actual = hex::encode(Sha256::digest(embedded.contents()));
+    let actual = crate::protocol::sha256_hex(embedded.contents());
     if actual != file.hash {
         return Err(Error::new(format!(
             "corrupt artifact {}: hash {actual} != manifest hash {}",

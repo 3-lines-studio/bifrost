@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, Semaphore, mpsc};
+use tokio::sync::{Mutex, OnceCell, Semaphore, mpsc};
 
 const FRAME_HEAD: u8 = 1;
 const FRAME_BODY: u8 = 2;
@@ -444,7 +444,8 @@ impl Drop for BunWorker {
 }
 
 pub struct BunIpcRenderer {
-    workers: Vec<Arc<BunWorker>>,
+    workers: Vec<Arc<OnceCell<Arc<BunWorker>>>>,
+    spawn: Option<SpawnSpec>,
     next: AtomicUsize,
     queue_gate: Semaphore,
     queue_wait: Duration,
@@ -495,8 +496,11 @@ impl BunIpcRenderer {
         max_queue: usize,
     ) -> Result<Self, String> {
         let worker = Arc::new(BunWorker::attach(socket.into()).await?);
+        let cell = Arc::new(OnceCell::new());
+        let _ = cell.set(worker);
         Ok(Self {
-            workers: vec![worker],
+            workers: vec![cell],
+            spawn: None,
             next: AtomicUsize::new(0),
             queue_gate: Semaphore::new(1 + max_queue),
             queue_wait: Duration::from_secs(2),
@@ -517,19 +521,19 @@ impl BunIpcRenderer {
             args,
             work_dir: work_dir.to_path_buf(),
         };
-        let mut set = tokio::task::JoinSet::new();
-        for idx in 0..count {
-            let s = spec.clone();
-            set.spawn(async move { BunWorker::start(s, idx).await.map(|w| (idx, Arc::new(w))) });
+        // Eager-1 boot: start worker 0 immediately for fastest cold start and half idle RAM;
+        // additional workers (1..count) scale up automatically on first saturation.
+        let first = Arc::new(BunWorker::start(spec.clone(), 0).await?);
+        let mut workers = Vec::with_capacity(count);
+        let cell0 = Arc::new(OnceCell::new());
+        let _ = cell0.set(first);
+        workers.push(cell0);
+        for _ in 1..count {
+            workers.push(Arc::new(OnceCell::new()));
         }
-        let mut slots: Vec<Option<Arc<BunWorker>>> = vec![None; count];
-        while let Some(res) = set.join_next().await {
-            let (idx, worker) = res.map_err(|e| format!("join worker start: {e}"))??;
-            slots[idx] = Some(worker);
-        }
-        let workers: Vec<Arc<BunWorker>> = slots.into_iter().map(Option::unwrap).collect();
         Ok(Self {
             workers,
+            spawn: Some(spec),
             next: AtomicUsize::new(0),
             queue_gate: Semaphore::new(count + max_queue),
             queue_wait,
@@ -624,14 +628,42 @@ impl Renderer for BunIpcRenderer {
             let encoded = encode_framed_request(&req)?;
             let count = self.workers.len();
             let start = self.next.fetch_add(1, Ordering::Relaxed) % count;
-            // Idle-first dispatch: grab an immediately free worker before queueing.
+
+            // 1. Idle-first across already-running workers (0 locks, single atomic load).
+            let mut first_unbooted: Option<usize> = None;
             for offset in 0..count {
-                let worker = &self.workers[(start + offset) % count];
-                if let Ok(permit) = Arc::clone(&worker.gate).try_acquire_owned() {
-                    return worker.render_with_permit(permit, &encoded).await;
+                let idx = (start + offset) % count;
+                if let Some(worker) = self.workers[idx].get() {
+                    if let Ok(permit) = Arc::clone(&worker.gate).try_acquire_owned() {
+                        return worker.render_with_permit(permit, &encoded).await;
+                    }
+                } else if first_unbooted.is_none() {
+                    first_unbooted = Some(idx);
                 }
             }
-            let worker = &self.workers[start];
+
+            // 2. All running workers are busy: scale up an unbooted worker on demand.
+            if let (Some(idx), Some(spec)) = (first_unbooted, &self.spawn) {
+                let cell = &self.workers[idx];
+                let worker = cell
+                    .get_or_try_init(|| async move {
+                        BunWorker::start(spec.clone(), idx)
+                            .await
+                            .map(Arc::new)
+                            .map_err(RenderError::Transport)
+                    })
+                    .await?;
+                let permit = Arc::clone(&worker.gate)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| RenderError::Transport("worker closed".into()))?;
+                return worker.render_with_permit(permit, &encoded).await;
+            }
+
+            // 3. All workers booted and busy: await next permit on round-robin target.
+            let worker = self.workers[start]
+                .get()
+                .expect("at least worker 0 is booted");
             let permit = Arc::clone(&worker.gate)
                 .acquire_owned()
                 .await
@@ -642,8 +674,10 @@ impl Renderer for BunIpcRenderer {
 
     fn health<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<(), RenderError>> + Send + 'a>> {
         Box::pin(async move {
-            for worker in &self.workers {
-                worker.ping().await?;
+            for slot in &self.workers {
+                if let Some(worker) = slot.get() {
+                    worker.ping().await?;
+                }
             }
             Ok(())
         })

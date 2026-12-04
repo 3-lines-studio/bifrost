@@ -42,6 +42,7 @@ struct RustPageMeta {
     has_loader: bool,
     loader_is_async: bool,
     loader_uses_ctx: bool,
+    has_action: bool,
     has_static: bool,
     mode: String,
     cache: String,
@@ -141,6 +142,11 @@ fn re_rust_pub_load() -> &'static Regex {
 fn re_rust_pub_async_load() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?m)^\s*pub\s+async\s+fn\s+load\b").unwrap())
+}
+
+fn re_rust_pub_action() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^\s*pub\s+async\s+fn\s+action\b").unwrap())
 }
 
 fn re_rust_load_uses_ctx() -> &'static Regex {
@@ -360,18 +366,29 @@ pub fn prepare_rust_app_router(
         page_files[i] = Some(page_rs);
     }
 
+    let action_patterns: HashSet<&str> = routes
+        .iter()
+        .zip(page_metas.iter())
+        .filter(|(_, m)| m.has_action)
+        .map(|(r, _)| r.pattern.as_str())
+        .collect();
     let page_patterns: HashSet<&str> = routes.iter().map(|r| r.pattern.as_str()).collect();
     for dir in &rust_dirs {
-        if !page_patterns.contains(dir.pattern.as_str()) {
-            continue;
-        }
-        for &method in &dir.http_methods {
-            if method == "get" || method == "head" {
-                return Err(format!(
-                    "bifrost: {method} in {}/route.rs conflicts with {}",
-                    dir.directory, names.page
-                ));
+        if page_patterns.contains(dir.pattern.as_str()) {
+            for &method in &dir.http_methods {
+                if method == "get" || method == "head" {
+                    return Err(format!(
+                        "bifrost: {method} in {}/route.rs conflicts with {}",
+                        dir.directory, names.page
+                    ));
+                }
             }
+        }
+        if action_patterns.contains(dir.pattern.as_str()) && dir.http_methods.contains(&"post") {
+            return Err(format!(
+                "bifrost: post in {}/route.rs conflicts with action() in {}/page.rs",
+                dir.directory, dir.directory
+            ));
         }
     }
 
@@ -447,6 +464,20 @@ pub fn prepare_rust_app_router(
     }
 
     let mut rows = rust_route_rows(&rust_dirs);
+    for (route, meta) in routes.iter().zip(page_metas.iter()) {
+        if meta.has_action {
+            let src = if route.directory == "." {
+                "page.rs".to_string()
+            } else {
+                format!("{}/page.rs", route.directory)
+            };
+            rows.push(RouteRow {
+                kind: "action".to_string(),
+                pattern: format!("POST {}", route.pattern),
+                source: src,
+            });
+        }
+    }
     for layout in &layout_files {
         let layout_path = &layout.path;
         let rel = layout_path.strip_prefix(route_root).unwrap_or(layout_path);
@@ -571,6 +602,7 @@ fn inspect_rust_page(file_path: &Path) -> Result<RustPageMeta, String> {
         has_loader,
         loader_is_async: has_loader && re_rust_pub_async_load().is_match(&text),
         loader_uses_ctx: has_loader && re_rust_load_uses_ctx().is_match(&text),
+        has_action: re_rust_pub_action().is_match(&text),
         has_static: re_rust_pub_static().is_match(&text),
         ..Default::default()
     };
@@ -1530,18 +1562,42 @@ fn write_rust_app_router_entry(
     out.push_str("\n    let app = builder.build().await?;\n");
     out.push_str("    if bifrost::building() {\n        return Ok(());\n    }\n\n");
     out.push_str("    let mut router = bifrost::axum::Router::new()\n");
+    let mut action_by_pattern: HashMap<String, usize> = HashMap::new();
+    for (i, (route, meta)) in routes.iter().zip(page_metas.iter()).enumerate() {
+        if meta.has_action {
+            action_by_pattern.insert(rust_axum_pattern(&route.pattern), i);
+        }
+    }
+    let mut wired_actions: HashSet<String> = HashSet::new();
     for (i, dir) in rust_dirs.iter().enumerate() {
         if dir.route_file.is_none() || dir.http_methods.is_empty() {
             continue;
         }
         let axum_pat = rust_axum_pattern(&dir.pattern);
-        let methods: String = dir
+        let mut methods: String = dir
             .http_methods
             .iter()
             .map(|m| format!(".{m}(__bifrost_api_{i}::{m})"))
             .collect();
+        if let Some(&page_idx) = action_by_pattern.get(&axum_pat) {
+            methods.push_str(&format!(".post(__bifrost_page_{page_idx}::action)"));
+            wired_actions.insert(axum_pat.clone());
+        }
         out.push_str(&format!(
             "        .route({}, bifrost::axum::routing::MethodRouter::new(){methods})\n",
+            js_quote(&axum_pat)
+        ));
+    }
+    for (i, (route, meta)) in routes.iter().zip(page_metas.iter()).enumerate() {
+        if !meta.has_action {
+            continue;
+        }
+        let axum_pat = rust_axum_pattern(&route.pattern);
+        if wired_actions.contains(&axum_pat) {
+            continue;
+        }
+        out.push_str(&format!(
+            "        .route({}, bifrost::axum::routing::post(__bifrost_page_{i}::action))\n",
             js_quote(&axum_pat)
         ));
     }
