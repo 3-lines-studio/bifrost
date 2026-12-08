@@ -418,7 +418,8 @@ func requireViteInstalled(dir string) error {
 }
 
 func copyEntries(source, target string) error {
-	return filepath.WalkDir(source, func(path string, entry os.DirEntry, walkErr error) error {
+	expected := make(map[string]struct{})
+	if err := filepath.WalkDir(source, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -430,6 +431,7 @@ func copyEntries(source, target string) error {
 		if entry.IsDir() {
 			return os.MkdirAll(destination, 0o700)
 		}
+		expected[relative] = struct{}{}
 		content, err := os.ReadFile(path)
 		if err != nil {
 			return err
@@ -439,7 +441,26 @@ func copyEntries(source, target string) error {
 			return err
 		}
 		return os.Rename(staging, destination)
-	})
+	}); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, "navigation") {
+			continue
+		}
+		if _, ok := expected[name]; !ok {
+			_ = os.Remove(filepath.Join(target, name))
+		}
+	}
+	return nil
 }
 
 func writeRoutesFile(path string, routes []protocol.RouteSpec) error {
@@ -576,7 +597,7 @@ func appRouterViewStamp(routeRoot string) (string, error) {
 			return nil
 		}
 		name := entry.Name()
-		if name != viewStyles.Page && !isRouteView(name) {
+		if _, isPage := pageFramework(name); !isPage && !isRouteView(name) {
 			return nil
 		}
 		rel, err := filepath.Rel(absolute, filePath)

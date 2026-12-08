@@ -1,4 +1,4 @@
-import { createServer, type ModuleNode, type Plugin } from "vite";
+import { createServer, searchForWorkspaceRoot, type ModuleNode, type Plugin } from "vite";
 import { existsSync, readFileSync, readdirSync, watch } from "node:fs";
 import path from "node:path";
 
@@ -48,9 +48,16 @@ function bifrostRoutesPlugin(): Plugin {
   const resolved = "\0" + id;
   return {
     name: "bifrost:routes",
-    resolveId(source) {
+    resolveId(source, importer) {
       if (source === "virtual:bifrost/navigation" && devEntries) {
-        for (const extension of [".ts", ".tsx", ".svelte"]) {
+        const cleanImporter = importer ? importer.split("?")[0].replace(/\\/g, "/") : "";
+        const isSvelteImporter =
+          cleanImporter.endsWith(".svelte") ||
+          cleanImporter.endsWith(".svelte.ts") ||
+          cleanImporter.endsWith(".svelte.js") ||
+          /\/\.bifrost\/views\/page-\d+(?:-pending|-nav)?\.ts$/.test(cleanImporter);
+        const extensions = isSvelteImporter ? [".svelte", ".ts", ".tsx"] : [".ts", ".tsx", ".svelte"];
+        for (const extension of extensions) {
           const file = path.join(devEntries, "navigation-api" + extension);
           if (existsSync(file)) return file;
         }
@@ -84,7 +91,8 @@ async function defaultFrameworkPlugins(dir: string): Promise<any[]> {
     const mod = await import("@sveltejs/vite-plugin-svelte");
     const hasSvelteCfg = existsSync(path.join(dir, "svelte.config.js")) || existsSync(path.join(dir, "svelte.config.mjs"));
     plugins.push(mod.svelte(hasSvelteCfg ? undefined : { compilerOptions: { experimental: { async: true } } }));
-  } else if (deps["@vitejs/plugin-react"]) {
+  }
+  if (deps["@vitejs/plugin-react"]) {
     const mod = await import("@vitejs/plugin-react");
     plugins.push(mod.default());
   } else if (deps["@solidjs/vite-plugin"]) {
@@ -113,6 +121,9 @@ const vite = await createServer({
     strictPort: true,
     cors: false,
     ws: { clientPort: 0 },
+    fs: devEntries
+      ? { allow: [searchForWorkspaceRoot(root), devEntries] }
+      : undefined,
     watch: devEntries
       ? { ignored: [devEntries, path.join(devEntries, "**")] }
       : undefined,

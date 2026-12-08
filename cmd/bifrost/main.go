@@ -259,7 +259,11 @@ type routeRow struct {
 func printRouteTable(description protocol.DescribeResult, extra []routeRow) {
 	rows := make([]routeRow, 0, len(description.Spec.Routes)+len(extra))
 	for _, route := range description.Spec.Routes {
-		rows = append(rows, routeRow{kind: route.Kind, pattern: route.Pattern, source: route.View})
+		source := route.View
+		if route.Framework != "" {
+			source += " (" + route.Framework + ")"
+		}
+		rows = append(rows, routeRow{kind: route.Kind, pattern: route.Pattern, source: source})
 	}
 	rows = append(rows, extra...)
 	_, _ = fmt.Fprintln(os.Stdout, "Bifrost routes:")

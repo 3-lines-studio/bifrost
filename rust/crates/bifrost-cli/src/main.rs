@@ -63,7 +63,14 @@ fn usage() {
 pub fn print_route_table(description: &DescribeResult, extra: &[RouteRow]) {
     println!("Bifrost routes:");
     for route in &description.spec.routes {
-        println!("  {:<12} {:<30} {}", route.kind, route.pattern, route.view);
+        if route.framework.is_empty() {
+            println!("  {:<12} {:<30} {}", route.kind, route.pattern, route.view);
+        } else {
+            println!(
+                "  {:<12} {:<30} {} ({})",
+                route.kind, route.pattern, route.view, route.framework
+            );
+        }
     }
     for row in extra {
         println!("  {:<12} {:<30} {}", row.kind, row.pattern, row.source);
@@ -748,6 +755,79 @@ mod tests {
             .unwrap();
         let conflict = prepare_rust_app_router(&tmp, &app, 0, 0).unwrap_err();
         assert!(conflict.contains("conflicts with action()"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn prepare_rust_app_router_mixes_react_and_svelte_pages() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bifrost-cli-mixed-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let app = tmp.join("app");
+        std::fs::create_dir_all(app.join("about")).unwrap();
+        std::fs::write(
+            tmp.join("package.json"),
+            r#"{"dependencies":{"react":"19.2.4","react-dom":"19.2.4","svelte":"^5.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("layout.tsx"),
+            "export const metadata = { title: \"React Shell\" };\nexport default function Layout({ children }: any) { return <div>{children}</div> }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("page.tsx"),
+            "export default function Page() { return <h1>React Home</h1> }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("layout.svelte"),
+            "<script module>\nexport const metadata = { title: \"Svelte Shell\" };\n</script>\n<script>let { children } = $props();</script><main>{@render children()}</main>\n",
+        )
+        .unwrap();
+        std::fs::write(app.join("about/page.svelte"), "<h1>Svelte About</h1>\n").unwrap();
+
+        let prepared = prepare_rust_app_router(&tmp, &app, 0, 0).unwrap();
+        let describe = prepared.static_describe.expect("precomputed describe");
+        assert_eq!(describe.spec.framework, "react");
+        let about_spec = describe
+            .spec
+            .routes
+            .iter()
+            .find(|r| r.pattern == "/about")
+            .unwrap();
+        assert_eq!(about_spec.framework, "svelte");
+        let home_spec = describe
+            .spec
+            .routes
+            .iter()
+            .find(|r| r.pattern == "/{$}")
+            .unwrap();
+        assert!(home_spec.framework.is_empty());
+
+        let generated = std::fs::read_to_string(tmp.join(".bifrost/app/app_router.rs")).unwrap();
+        assert!(generated.contains(".framework(\"react\")"));
+        assert!(generated.contains(".with_framework(\"svelte\")"));
+
+        assert!(tmp.join(".bifrost/views/metadata.tsx").exists());
+        assert!(tmp.join(".bifrost/views/metadata.ts").exists());
+
+        let react_view = std::fs::read_to_string(tmp.join(&home_spec.view)).unwrap();
+        assert!(react_view.contains("layout.tsx") && !react_view.contains("layout.svelte"));
+        let svelte_view = std::fs::read_to_string(tmp.join(&about_spec.view)).unwrap();
+        assert!(svelte_view.contains("layout.svelte") && !svelte_view.contains("layout.tsx"));
+
+        // Duplicate page.tsx + page.svelte in same dir must fail clearly
+        std::fs::write(
+            app.join("about/page.tsx"),
+            "export default function Page() { return null }\n",
+        )
+        .unwrap();
+        let dup = prepare_rust_app_router(&tmp, &app, 0, 0).unwrap_err();
+        assert!(dup.contains("duplicate route"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

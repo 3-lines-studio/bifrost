@@ -124,6 +124,7 @@ type viewPlan struct {
 	ID         string
 	Source     string
 	Mode       string
+	Framework  view.Framework
 	ClientFile string
 	ServerFile string
 }
@@ -333,9 +334,9 @@ func Build(ctx context.Context, options Options) error {
 	var views []protocol.BuiltView
 	var clientFiles []protocol.FileRef
 	if options.ExternalDevelopment {
-		views, clientFiles, err = collectExternalDevelopmentViews(temporary, plans)
+		views, clientFiles, err = collectExternalDevelopmentViews(temporary, plans, fw)
 	} else {
-		views, clientFiles, err = collectBuiltViews(temporary, plans, options.Development)
+		views, clientFiles, err = collectBuiltViews(temporary, plans, options.Development, fw)
 	}
 	if err != nil {
 		return err
@@ -392,6 +393,18 @@ func Build(ctx context.Context, options Options) error {
 	if err != nil {
 		return err
 	}
+	var extraToolchains map[string]string
+	used := usedFrameworks(plans, fw)
+	if len(used) > 1 {
+		extraToolchains = make(map[string]string, len(used))
+		for _, item := range used {
+			tc, err := item.Toolchain(describe.SourceRoot)
+			if err != nil {
+				return err
+			}
+			extraToolchains[tc.Name] = tc.Version
+		}
+	}
 	bifrostVersion := options.Version
 	if bifrostVersion == "" {
 		bifrostVersion = "devel"
@@ -406,6 +419,7 @@ func Build(ctx context.Context, options Options) error {
 			Vite:        viteVersion,
 			View:        viewToolchain.Name,
 			ViewVersion: viewToolchain.Version,
+			Views:       extraToolchains,
 		},
 		Runtime:     runtimeRef,
 		RuntimeKind: runtimeKind,
@@ -601,6 +615,14 @@ func planViews(describe protocol.DescribeResult, output string, routeParams map[
 	routeViews := make(map[string]string, len(describe.Spec.Routes))
 	navigationViews := make(map[string]string, len(describe.Spec.Routes))
 	for _, route := range describe.Spec.Routes {
+		routeFW := fw
+		if route.Framework != "" {
+			var err error
+			routeFW, err = view.For(route.Framework)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+		}
 		mode := "hydrate"
 		if route.Kind == "client" {
 			mode = "mount"
@@ -609,9 +631,12 @@ func planViews(describe protocol.DescribeResult, output string, routeParams map[
 		if route.Navigation {
 			key += "\x00navigation"
 		}
+		if routeFW.Name() != fw.Name() {
+			key += "\x00" + routeFW.Name()
+		}
 		id := digest(key)
-		clientName, serverName := fw.EntryFiles(id)
-		plan := viewPlan{Navigation: route.Navigation, ID: id, Source: route.View, Mode: mode, ClientFile: filepath.Join(output, "entries", clientName)}
+		clientName, serverName := routeFW.EntryFiles(id)
+		plan := viewPlan{Navigation: route.Navigation, ID: id, Source: route.View, Mode: mode, Framework: routeFW, ClientFile: filepath.Join(output, "entries", clientName)}
 		if mode == "hydrate" {
 			plan.ServerFile = filepath.Join(output, "entries", serverName)
 		}
@@ -633,7 +658,9 @@ func writeEntries(sourceRoot, output string, plans []viewPlan, routes []clientRo
 	if err := writeNavigation(sourceRoot, output, plans, routes, fw); err != nil {
 		return err
 	}
+	multi := len(usedFrameworks(plans, fw)) > 1
 	for _, plan := range plans {
+		planFW := planFramework(plan, fw)
 		source, err := resolveSourceFile(sourceRoot, plan.Source)
 		if err != nil {
 			return err
@@ -641,12 +668,12 @@ func writeEntries(sourceRoot, output string, plans []viewPlan, routes []clientRo
 		quoted := strconv.Quote(filepath.ToSlash(source))
 		var client string
 		if plan.Mode == "mount" {
-			client = fw.MountEntry(quoted)
+			client = planFW.MountEntry(quoted)
 		} else {
-			client = fw.HydrateEntry(quoted)
+			client = planFW.HydrateEntry(quoted)
 		}
 		if plan.Navigation {
-			client = "import * as page from " + quoted + ";\nimport { start } from './navigation.tsx';\nstart(page);\n"
+			client = "import * as page from " + quoted + ";\nimport { start } from './" + navigationFile(planFW, multi) + "';\nstart(page);\n"
 		}
 		if buildID != "" {
 			client += "const bifrostBuild=" + strconv.Quote(buildID) + ";async function bifrostPoll(){try{const r=await fetch('/_bifrost/build-id?wait='+bifrostBuild,{cache:'no-store'});if(r.ok){if((await r.text())!==bifrostBuild){location.reload();return;}setTimeout(bifrostPoll,0);}else{setTimeout(bifrostPoll,500);}}catch{setTimeout(bifrostPoll,500);}}bifrostPoll();\n"
@@ -655,7 +682,7 @@ func writeEntries(sourceRoot, output string, plans []viewPlan, routes []clientRo
 			return err
 		}
 		if plan.ServerFile != "" {
-			server := fw.ServerEntry(quoted)
+			server := planFW.ServerEntry(quoted)
 			if err := os.WriteFile(plan.ServerFile, []byte(server), 0o644); err != nil {
 				return err
 			}
@@ -796,7 +823,7 @@ type viteManifestEntry struct {
 
 type viteManifest map[string]viteManifestEntry
 
-func collectExternalDevelopmentViews(output string, plans []viewPlan) ([]protocol.BuiltView, []protocol.FileRef, error) {
+func collectExternalDevelopmentViews(output string, plans []viewPlan, defaultFW view.Framework) ([]protocol.BuiltView, []protocol.FileRef, error) {
 	views := make([]protocol.BuiltView, len(plans))
 	files := make([]protocol.FileRef, len(plans))
 	for index, plan := range plans {
@@ -807,13 +834,17 @@ func collectExternalDevelopmentViews(output string, plans []viewPlan) ([]protoco
 		if err != nil {
 			return nil, nil, err
 		}
-		views[index] = protocol.BuiltView{ID: plan.ID, Source: plan.Source, Mode: plan.Mode, Client: protocol.AssetSet{Entry: ref}}
+		viewFW := ""
+		if planFW := planFramework(plan, defaultFW); planFW.Name() != defaultFW.Name() {
+			viewFW = planFW.Name()
+		}
+		views[index] = protocol.BuiltView{ID: plan.ID, Source: plan.Source, Mode: plan.Mode, Framework: viewFW, Client: protocol.AssetSet{Entry: ref}}
 		files[index] = ref
 	}
 	return views, files, nil
 }
 
-func collectBuiltViews(output string, plans []viewPlan, development bool) ([]protocol.BuiltView, []protocol.FileRef, error) {
+func collectBuiltViews(output string, plans []viewPlan, development bool, defaultFW view.Framework) ([]protocol.BuiltView, []protocol.FileRef, error) {
 	clientManifestPath := filepath.Join(output, "dist", "client-manifest.json")
 	clientManifest, err := readViteManifest(clientManifestPath)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -856,11 +887,16 @@ func collectBuiltViews(output string, plans []viewPlan, development bool) ([]pro
 		if err != nil {
 			return nil, nil, err
 		}
+		viewFW := ""
+		if planFW := planFramework(plan, defaultFW); planFW.Name() != defaultFW.Name() {
+			viewFW = planFW.Name()
+		}
 		view := protocol.BuiltView{
-			ID:     plan.ID,
-			Source: plan.Source,
-			Mode:   plan.Mode,
-			Client: protocol.AssetSet{Entry: clientEntry, Imports: imports, Styles: styles},
+			ID:        plan.ID,
+			Source:    plan.Source,
+			Mode:      plan.Mode,
+			Framework: viewFW,
+			Client:    protocol.AssetSet{Entry: clientEntry, Imports: imports, Styles: styles},
 		}
 		if !development && plan.ServerFile != "" {
 			_, serverRecord, err := viteEntry(serverManifest, plan.ID+"-server")
@@ -1080,12 +1116,20 @@ func buildRoutes(ctx context.Context, output string, spec protocol.Spec, generat
 		built := protocol.BuiltRoute{Pattern: route.Pattern, Kind: route.Kind, ViewID: routeViews[route.Pattern]}
 		if route.Kind == "static" {
 			builtView := viewMap[built.ViewID]
+			viewFW := fw
+			if builtView.Framework != "" {
+				var fwErr error
+				viewFW, fwErr = view.For(builtView.Framework)
+				if fwErr != nil {
+					return nil, fwErr
+				}
+			}
 			var documents []protocol.Document
 			var err error
 			if development {
-				documents, err = writeDevelopmentStaticDocuments(output, builtView, pagesByPattern[route.Pattern], fw)
+				documents, err = writeDevelopmentStaticDocuments(output, builtView, pagesByPattern[route.Pattern], viewFW)
 			} else {
-				documents, err = renderStaticPages(ctx, process, output, builtView, pagesByPattern[route.Pattern], staticWorkers, limits, fw, assetBase)
+				documents, err = renderStaticPages(ctx, process, output, builtView, pagesByPattern[route.Pattern], staticWorkers, limits, viewFW, assetBase)
 			}
 			if err != nil {
 				return nil, err

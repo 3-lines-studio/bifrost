@@ -95,11 +95,16 @@ func (Svelte) NavigationAPI() string {
   export { default as RouteShell } from "./navigation-shell.svelte";
 
   const routeKey = Symbol.for("bifrost.route");
-
-  let router;
+  const routerKey = Symbol.for("bifrost.router");
 
   export function setRouter(value) {
-    router = value;
+    globalThis[routerKey] = value;
+  }
+
+  function getRouter() {
+    const router = globalThis[routerKey];
+    if (!router) throw new Error("Bifrost navigation requires a mounted App Router app");
+    return router;
   }
 
   export function createShellState(initial) {
@@ -108,18 +113,15 @@ func (Svelte) NavigationAPI() string {
   }
 
   export async function navigate(href) {
-    if (!router) throw new Error("Bifrost navigation requires a mounted App Router app");
-    await router.navigate(href);
+    await getRouter().navigate(href);
   }
 
   export async function replace(href) {
-    if (!router) throw new Error("Bifrost navigation requires a mounted App Router app");
-    await router.replace(href);
+    await getRouter().replace(href);
   }
 
   export async function refresh() {
-    if (!router) throw new Error("Bifrost navigation requires a mounted App Router app");
-    await router.refresh();
+    await getRouter().refresh();
   }
 
   export async function submit(target, options = {}) {

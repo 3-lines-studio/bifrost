@@ -19,26 +19,47 @@ type clientRoute struct {
 	Rank   []int
 }
 
-func writeNavigation(sourceRoot, output string, plans []viewPlan, routes []clientRoute, fw view.Framework) error {
-	for name, content := range fw.NavigationFiles() {
-		if err := os.WriteFile(filepath.Join(output, "entries", name), []byte(content), 0o644); err != nil {
-			return err
-		}
+func planFramework(plan viewPlan, fallback view.Framework) view.Framework {
+	if plan.Framework != nil {
+		return plan.Framework
 	}
-	var modules strings.Builder
+	return fallback
+}
+
+func usedFrameworks(plans []viewPlan, fallback view.Framework) []view.Framework {
+	seen := make(map[string]view.Framework)
 	for _, plan := range plans {
-		if !plan.Navigation {
-			continue
-		}
-		source, err := resolveSourceFile(sourceRoot, plan.Source)
-		if err != nil {
-			return err
-		}
-		modules.WriteString(strconv.Quote(plan.ID) + ": () => import(" + strconv.Quote(filepath.ToSlash(source)) + "),\n")
+		item := planFramework(plan, fallback)
+		seen[item.Name()] = item
 	}
-	if modules.Len() == 0 {
-		return nil
+	if len(seen) == 0 {
+		return []view.Framework{fallback}
 	}
+	names := make([]string, 0, len(seen))
+	for name := range seen {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	frameworks := make([]view.Framework, 0, len(names))
+	for _, name := range names {
+		frameworks = append(frameworks, seen[name])
+	}
+	return frameworks
+}
+
+func navigationFile(fw view.Framework, multi bool) string {
+	if !multi {
+		return "navigation.tsx"
+	}
+	if fw.Name() == "svelte" {
+		return "navigation-svelte.ts"
+	}
+	return "navigation-" + fw.Name() + ".tsx"
+}
+
+func writeNavigation(sourceRoot, output string, plans []viewPlan, routes []clientRoute, fw view.Framework) error {
+	frameworks := usedFrameworks(plans, fw)
+	multi := len(frameworks) > 1
 	var table strings.Builder
 	for _, route := range routes {
 		params := make([]string, 0, len(route.Params))
@@ -47,9 +68,33 @@ func writeNavigation(sourceRoot, output string, plans []viewPlan, routes []clien
 		}
 		fmt.Fprintf(&table, "{ pattern: new RegExp(%s), params: [%s], id: %s },\n", strconv.Quote(route.Regexp), strings.Join(params, ", "), strconv.Quote(route.ID))
 	}
-	client := strings.Replace(navigationClient, "./navigation-api", "./"+fw.NavigationAPIFile(), 1)
-	source := fw.NavigationRuntime() + "const routes = [\n" + table.String() + "];\nconst modules = {\n" + modules.String() + "};\n" + client
-	return os.WriteFile(filepath.Join(output, "entries", "navigation.tsx"), []byte(source), 0o644)
+	for _, item := range frameworks {
+		for name, content := range item.NavigationFiles() {
+			if err := os.WriteFile(filepath.Join(output, "entries", name), []byte(content), 0o644); err != nil {
+				return err
+			}
+		}
+		var modules strings.Builder
+		for _, plan := range plans {
+			if !plan.Navigation || planFramework(plan, fw).Name() != item.Name() {
+				continue
+			}
+			source, err := resolveSourceFile(sourceRoot, plan.Source)
+			if err != nil {
+				return err
+			}
+			modules.WriteString(strconv.Quote(plan.ID) + ": () => import(" + strconv.Quote(filepath.ToSlash(source)) + "),\n")
+		}
+		if modules.Len() == 0 {
+			continue
+		}
+		client := strings.Replace(navigationClient, "./navigation-api", "./"+item.NavigationAPIFile(), 1)
+		source := item.NavigationRuntime() + "const routes = [\n" + table.String() + "];\nconst modules = {\n" + modules.String() + "};\n" + client
+		if err := os.WriteFile(filepath.Join(output, "entries", navigationFile(item, multi)), []byte(source), 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func clientRoutes(navigationViews map[string]string, routeParams map[string][]string) []clientRoute {
@@ -258,6 +303,12 @@ export function start(page) {
       for (let node = headStart.nextSibling; node !== headEnd; node = node.nextSibling) {
         if (node instanceof Element && node.matches("base, meta[http-equiv]")) {
           throw new Error("Head requires document navigation");
+        }
+      }
+      if (mode !== "refresh" && url.pathname !== renderedURL.pathname) {
+        const matched = matchRoute(url.pathname);
+        if (matched && !Object.hasOwn(modules, matched.id)) {
+          throw new Error("Cross-framework navigation requires document navigation");
         }
       }
       const responsePromise = fetch(url, {

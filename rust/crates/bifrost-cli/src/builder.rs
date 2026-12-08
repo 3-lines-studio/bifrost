@@ -2,7 +2,9 @@ use crate::cargo::{
     bun_compile_target, cargo_build_binary, cargo_build_dev_binary, ensure_embed_placeholder,
     resolve_cargo_project, run_binary_phase, which,
 };
-use crate::navigation::{ClientRoute, client_routes, path_to_slash, write_navigation};
+use crate::navigation::{
+    ClientRoute, client_routes, navigation_file, path_to_slash, used_frameworks, write_navigation,
+};
 use crate::view::{Framework, js_quote, package_version};
 use bifrost::dochtml::{Shell, escape_script_json, normalize_asset_base};
 use bifrost::protocol::{
@@ -78,6 +80,7 @@ pub struct ViewPlan {
     pub id: String,
     pub source: String,
     pub mode: String,
+    pub framework: Framework,
     pub client_file: PathBuf,
     pub server_file: Option<PathBuf>,
 }
@@ -221,7 +224,7 @@ async fn run_build_in_staging(
 
     let fw = Framework::for_name(&describe.spec.framework)?;
     let (plans, route_views, client_routes) =
-        plan_views(describe, temporary, &options.route_params, fw);
+        plan_views(describe, temporary, &options.route_params, fw)?;
     let source_root = Path::new(&describe.source_root);
 
     write_entries(
@@ -275,9 +278,9 @@ async fn run_build_in_staging(
     }
 
     let (mut views, client_files) = if options.external_development {
-        collect_external_dev_views(temporary, &plans)?
+        collect_external_dev_views(temporary, &plans, fw)?
     } else {
-        collect_built_views(temporary, &plans, options.development)?
+        collect_built_views(temporary, &plans, options.development, fw)?
     };
 
     let static_workers = options.static_workers.max(1);
@@ -329,6 +332,14 @@ async fn run_build_in_staging(
         .unwrap_or_default();
     let vite_version = package_version(source_root, "vite");
     let view_toolchain = fw.toolchain(source_root)?;
+    let used = used_frameworks(&plans, fw);
+    let mut extra_views = BTreeMap::new();
+    if used.len() > 1 {
+        for item in used {
+            let tc = item.toolchain(source_root)?;
+            extra_views.insert(tc.name.to_string(), tc.version);
+        }
+    }
     let bifrost_version = if options.version.is_empty() {
         "devel".to_string()
     } else {
@@ -359,6 +370,7 @@ async fn run_build_in_staging(
             vite: vite_version,
             view: view_toolchain.name.to_string(),
             view_version: view_toolchain.version,
+            views: extra_views,
         },
         runtime: runtime_ref,
         runtime_kind,
@@ -427,12 +439,17 @@ fn plan_views(
     output: &Path,
     route_params: &HashMap<String, Vec<String>>,
     fw: Framework,
-) -> (Vec<ViewPlan>, HashMap<String, String>, Vec<ClientRoute>) {
+) -> Result<(Vec<ViewPlan>, HashMap<String, String>, Vec<ClientRoute>), String> {
     let mut by_key: BTreeMap<String, ViewPlan> = BTreeMap::new();
     let mut route_views = HashMap::with_capacity(describe.spec.routes.len());
     let mut navigation_views = HashMap::with_capacity(describe.spec.routes.len());
 
     for route in &describe.spec.routes {
+        let route_fw = if route.framework.is_empty() {
+            fw
+        } else {
+            Framework::for_name(&route.framework)?
+        };
         let mode = if route.kind == "client" {
             "mount"
         } else {
@@ -442,14 +459,19 @@ fn plan_views(
         if route.navigation {
             key.push_str("\0navigation");
         }
+        if route_fw != fw {
+            key.push('\0');
+            key.push_str(route_fw.name());
+        }
         let id = digest_str(&key);
-        let (client_name, server_name) = fw.entry_files(&id);
+        let (client_name, server_name) = route_fw.entry_files(&id);
         let entries = output.join("entries");
         let plan = ViewPlan {
             navigation: route.navigation,
             id: id.clone(),
             source: route.view.clone(),
             mode: mode.to_string(),
+            framework: route_fw,
             client_file: entries.join(client_name),
             server_file: if mode == "hydrate" {
                 Some(entries.join(server_name))
@@ -466,7 +488,7 @@ fn plan_views(
 
     let plans: Vec<ViewPlan> = by_key.into_values().collect();
     let client = client_routes(&navigation_views, route_params);
-    (plans, route_views, client)
+    Ok((plans, route_views, client))
 }
 
 fn write_entries(
@@ -478,17 +500,20 @@ fn write_entries(
     fw: Framework,
 ) -> Result<(), String> {
     write_navigation(source_root, output, plans, routes, fw)?;
+    let multi = used_frameworks(plans, fw).len() > 1;
     for plan in plans {
+        let plan_fw = plan.framework;
         let source = resolve_source_file(source_root, &plan.source)?;
         let quoted = js_quote(&path_to_slash(&source));
         let mut client = if plan.navigation {
+            let nav_file = navigation_file(plan_fw, multi);
             format!(
-                "import * as page from {quoted};\nimport {{ start }} from './navigation.tsx';\nstart(page);\n"
+                "import * as page from {quoted};\nimport {{ start }} from './{nav_file}';\nstart(page);\n"
             )
         } else if plan.mode == "mount" {
-            fw.mount_entry(&quoted)
+            plan_fw.mount_entry(&quoted)
         } else {
-            fw.hydrate_entry(&quoted)
+            plan_fw.hydrate_entry(&quoted)
         };
         if !build_id.is_empty() {
             client.push_str(&format!(
@@ -499,7 +524,7 @@ fn write_entries(
         fs::write(&plan.client_file, client)
             .map_err(|e| format!("bifrost: write {}: {e}", plan.client_file.display()))?;
         if let Some(ref server_file) = plan.server_file {
-            let server = fw.server_entry(&quoted);
+            let server = plan_fw.server_entry(&quoted);
             fs::write(server_file, server)
                 .map_err(|e| format!("bifrost: write {}: {e}", server_file.display()))?;
         }
@@ -688,6 +713,7 @@ type ViteManifest = HashMap<String, ViteManifestEntry>;
 fn collect_external_dev_views(
     output: &Path,
     plans: &[ViewPlan],
+    default_fw: Framework,
 ) -> Result<(Vec<BuiltView>, Vec<FileRef>), String> {
     let mut views = Vec::with_capacity(plans.len());
     let mut files = Vec::with_capacity(plans.len());
@@ -696,10 +722,16 @@ fn collect_external_dev_views(
             return Err("bifrost: external Vite development requires mount views".to_string());
         }
         let r = file_ref(output, &plan.client_file)?;
+        let view_fw = if plan.framework != default_fw {
+            plan.framework.name().to_string()
+        } else {
+            String::new()
+        };
         views.push(BuiltView {
             id: plan.id.clone(),
             source: plan.source.clone(),
             mode: plan.mode.clone(),
+            framework: view_fw,
             client: AssetSet {
                 entry: r.clone(),
                 styles: Vec::new(),
@@ -716,6 +748,7 @@ fn collect_built_views(
     output: &Path,
     plans: &[ViewPlan],
     development: bool,
+    default_fw: Framework,
 ) -> Result<(Vec<BuiltView>, Vec<FileRef>), String> {
     let client_manifest_path = output.join("dist").join("client-manifest.json");
     let client_manifest = if client_manifest_path.exists() {
@@ -745,10 +778,16 @@ fn collect_built_views(
         let (import_paths, style_paths) = vite_client_deps(&client_manifest, client_key);
         let imports = refs_for_rel_paths(output, &output.join("dist"), &import_paths)?;
         let styles = refs_for_rel_paths(output, &output.join("dist"), &style_paths)?;
+        let view_fw = if plan.framework != default_fw {
+            plan.framework.name().to_string()
+        } else {
+            String::new()
+        };
         let mut view = BuiltView {
             id: plan.id.clone(),
             source: plan.source.clone(),
             mode: plan.mode.clone(),
+            framework: view_fw,
             client: AssetSet {
                 entry: client_entry,
                 styles,
@@ -956,12 +995,17 @@ async fn build_routes(
             let built_view = view_map
                 .get(view_id.as_str())
                 .ok_or_else(|| format!("bifrost: missing view {view_id:?}"))?;
+            let view_fw = if built_view.framework.is_empty() {
+                fw
+            } else {
+                Framework::for_name(&built_view.framework)?
+            };
             let pages = pages_by_pattern
                 .get(route.pattern.as_str())
                 .map(|v| v.as_slice())
                 .unwrap_or(&[]);
             built.documents = if development {
-                write_dev_static_documents(output, built_view, pages, fw)?
+                write_dev_static_documents(output, built_view, pages, view_fw)?
             } else {
                 let r = renderer
                     .as_ref()
@@ -973,7 +1017,7 @@ async fn build_routes(
                     pages,
                     static_workers,
                     limits,
-                    fw,
+                    view_fw,
                     asset_base,
                 )
                 .await?
@@ -1439,8 +1483,13 @@ pub fn export_static(build_dir: &Path, export_dir: &Path) -> Result<(), String> 
                             route.pattern, route.view_id
                         )
                     })?;
+                    let view_fw = if v.framework.is_empty() {
+                        fw
+                    } else {
+                        Framework::for_name(&v.framework)?
+                    };
                     let shell =
-                        Shell::new_for_framework(&v.client, &manifest.asset_base, fw.name())
+                        Shell::new_for_framework(&v.client, &manifest.asset_base, view_fw.name())
                             .map_err(|e| e.to_string())?;
                     let doc = shell.client_document();
                     let client_path = if route.pattern == "/{$}" {

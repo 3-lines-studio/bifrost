@@ -1376,3 +1376,167 @@ const Mode = "client"
 		t.Fatalf("types.d.ts leaked json:\"-\" field:\n%s", typesText)
 	}
 }
+
+func TestAppRouterMixedReactAndSveltePages(t *testing.T) {
+	t.Cleanup(func() { useFramework(t.TempDir()) })
+	projectRoot := t.TempDir()
+	files := map[string]string{
+		"go.mod":       "module mixed.test/app\n\ngo 1.27.0\n",
+		"package.json": `{"dependencies":{"react":"19.2.4","react-dom":"19.2.4","svelte":"5.58.0"}}`,
+		"app/layout.tsx": `export const metadata = { title: "React App" };
+export default function Layout({ children }: { children: any }) { return <div>{children}</div> }
+`,
+		"app/page.tsx":      "export default function Page() { return <h1>React Home</h1> }\n",
+		"app/not-found.tsx": "export default function NotFound() { return <h1>React 404</h1> }\n",
+		"app/layout.svelte": "<script module>\nexport const metadata = { title: \"Svelte Shell\" };\n</script>\n<script>let { children } = $props();</script><main>{@render children()}</main>",
+		"app/about/page.svelte": `<script>let { message } = $props();</script><h1>{message}</h1>`,
+		"app/about/page.go": `package about
+
+import "net/http"
+
+func Load(r *http.Request) (map[string]any, error) {
+	return map[string]any{"message": "Hello Svelte"}, nil
+}
+`,
+		"app/not-found.svelte": `<h1>Svelte 404</h1>`,
+	}
+	for rel, content := range files {
+		full := filepath.Join(projectRoot, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	root, routeRoot, ok, err := appRouterRoots(projectRoot, ".")
+	if err != nil || !ok {
+		t.Fatalf("appRouterRoots = (%q, %q, %v, %v)", root, routeRoot, ok, err)
+	}
+	app, err := prepareAppRouter(context.Background(), root, routeRoot, 0, 0)
+	if err != nil {
+		t.Fatalf("prepareAppRouter mixed: %v", err)
+	}
+
+	mainData, err := os.ReadFile(filepath.Join(app.WorkDir, "main.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainText := string(mainData)
+	for _, want := range []string{
+		`Framework: "react"`,
+		`bifrost.Server("/{$}", ".bifrost/views/page-`,
+		`bifrost.Server("/about", ".bifrost/views/page-`,
+		`.WithFramework("svelte")`,
+	} {
+		if !strings.Contains(mainText, want) {
+			t.Fatalf("generated main missing %q:\n%s", want, mainText)
+		}
+	}
+	// Both metadata modules should exist.
+	for _, meta := range []string{"metadata.tsx", "metadata.ts"} {
+		if _, err := os.Stat(filepath.Join(projectRoot, ".bifrost", "views", meta)); err != nil {
+			t.Fatalf("missing %s: %v", meta, err)
+		}
+	}
+	// Check React view only wraps with layout.tsx and Svelte view only wraps with layout.svelte.
+	entries, err := os.ReadDir(filepath.Join(projectRoot, ".bifrost", "views"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawReactView, sawSvelteView := false, false
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, "page-") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(projectRoot, ".bifrost", "views", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(data)
+		if strings.HasSuffix(name, ".tsx") {
+			sawReactView = true
+			if strings.Contains(text, "layout.svelte") {
+				t.Fatalf("React view %s inherited layout.svelte:\n%s", name, text)
+			}
+			if !strings.Contains(text, "layout.tsx") {
+				t.Fatalf("React view %s missing layout.tsx:\n%s", name, text)
+			}
+		}
+		if strings.HasSuffix(name, ".ts") {
+			sawSvelteView = true
+			if strings.Contains(text, "layout.tsx") {
+				t.Fatalf("Svelte view %s inherited layout.tsx:\n%s", name, text)
+			}
+			if !strings.Contains(text, "layout.svelte") {
+				t.Fatalf("Svelte view %s missing layout.svelte:\n%s", name, text)
+			}
+		}
+	}
+	if !sawReactView || !sawSvelteView {
+		t.Fatalf("expected both react and svelte generated views, sawReact=%v sawSvelte=%v", sawReactView, sawSvelteView)
+	}
+
+	// Duplicate page.tsx and page.svelte in the same directory must error cleanly.
+	if err := os.WriteFile(filepath.Join(projectRoot, "app", "about", "page.tsx"), []byte("export default function Page() { return null }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prepareAppRouter(context.Background(), root, routeRoot, 0, 0); err == nil || !strings.Contains(err.Error(), "duplicate route") {
+		t.Fatalf("expected duplicate route error for page.tsx + page.svelte, got %v", err)
+	}
+}
+
+func TestAppRouterMigrationStepInstallingSvelteKeepsReactWorking(t *testing.T) {
+	t.Cleanup(func() { useFramework(t.TempDir()) })
+	projectRoot := t.TempDir()
+	files := map[string]string{
+		"go.mod":       "module migrate.test/app\n\ngo 1.27.0\n",
+		"package.json": `{"dependencies":{"react":"19.2.4","react-dom":"19.2.4","svelte":"5.58.0"}}`,
+		"app/page.tsx": "export default function Page() { return <h1>Still React</h1> }\n",
+	}
+	for rel, content := range files {
+		full := filepath.Join(projectRoot, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, routeRoot, ok, err := appRouterRoots(projectRoot, ".")
+	if err != nil || !ok {
+		t.Fatalf("appRouterRoots = (%q, %q, %v, %v)", root, routeRoot, ok, err)
+	}
+	app, err := prepareAppRouter(context.Background(), root, routeRoot, 0, 0)
+	if err != nil {
+		t.Fatalf("prepareAppRouter failed when svelte is installed alongside react-only pages: %v", err)
+	}
+	mainData, err := os.ReadFile(filepath.Join(app.WorkDir, "main.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(mainData), `Framework: "react"`) || strings.Contains(string(mainData), `WithFramework`) {
+		t.Fatalf("unexpected generated main:\n%s", mainData)
+	}
+
+	// Now migrate the last page to Svelte while react is still in package.json.
+	if err := os.Remove(filepath.Join(projectRoot, "app", "page.tsx")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projectRoot, "app", "page.svelte"), []byte("<h1>Now Svelte</h1>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	app, err = prepareAppRouter(context.Background(), root, routeRoot, 0, 0)
+	if err != nil {
+		t.Fatalf("prepareAppRouter failed when all pages migrated to svelte: %v", err)
+	}
+	mainData, err = os.ReadFile(filepath.Join(app.WorkDir, "main.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(mainData), `Framework: "svelte"`) || strings.Contains(string(mainData), `WithFramework`) {
+		t.Fatalf("expected pure svelte main after migrating all pages:\n%s", mainData)
+	}
+}

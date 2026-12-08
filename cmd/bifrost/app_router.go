@@ -44,6 +44,7 @@ type appRoute struct {
 	Pattern      string
 	Params       []routeParam
 	View         string
+	Framework    view.Framework
 	ImportPath   string
 	Alias        string
 	PageGo       bool
@@ -75,11 +76,75 @@ type goDir struct {
 
 var viewLayer = view.Default()
 
+var viewLayers = []view.Framework{viewLayer}
+
 var viewStyles = viewLayer.Names()
 
 func useFramework(dir string) {
-	viewLayer = view.Detect(dir)
+	viewLayers = view.DetectAll(dir)
+	viewLayer = viewLayers[0]
 	viewStyles = viewLayer.Names()
+}
+
+func activeViewLayers() []view.Framework {
+	if len(viewLayers) == 0 || viewLayers[0].Name() != viewLayer.Name() {
+		return []view.Framework{viewLayer}
+	}
+	return viewLayers
+}
+
+func routeFramework(route appRoute) view.Framework {
+	if route.Framework != nil {
+		return route.Framework
+	}
+	return viewLayer
+}
+
+func pageFramework(name string) (view.Framework, bool) {
+	for _, fw := range activeViewLayers() {
+		if name == fw.Names().Page {
+			return fw, true
+		}
+	}
+	return nil, false
+}
+
+func notFoundFramework(name string) (view.Framework, bool) {
+	for _, fw := range activeViewLayers() {
+		if name == fw.Names().NotFound {
+			return fw, true
+		}
+	}
+	return nil, false
+}
+
+func routeViewFramework(name string) (view.Framework, bool) {
+	for _, fw := range activeViewLayers() {
+		names := fw.Names()
+		switch name {
+		case names.Layout, names.Template, names.Error, names.NotFound, names.Loading:
+			return fw, true
+		}
+	}
+	return nil, false
+}
+
+func dirPageFile(dir string) (string, bool) {
+	for _, fw := range activeViewLayers() {
+		if fileExists(filepath.Join(dir, fw.Names().Page)) {
+			return fw.Names().Page, true
+		}
+	}
+	return "", false
+}
+
+func expectedPageNames() string {
+	layers := activeViewLayers()
+	names := make([]string, 0, len(layers))
+	for _, fw := range layers {
+		names = append(names, fw.Names().Page)
+	}
+	return strings.Join(names, " or ")
 }
 
 func appRouterRoots(dir, packagePath string) (string, string, bool, error) {
@@ -92,10 +157,10 @@ func appRouterRoots(dir, packagePath string) (string, string, bool, error) {
 		return "", "", false, err
 	}
 	useFramework(projectRoot)
-	rootPage := fileExists(filepath.Join(projectRoot, viewStyles.Page))
-	appPage := fileExists(filepath.Join(projectRoot, "app", viewStyles.Page))
+	rootPageName, rootPage := dirPageFile(projectRoot)
+	appPageName, appPage := dirPageFile(filepath.Join(projectRoot, "app"))
 	if rootPage && appPage {
-		return "", "", false, fmt.Errorf("bifrost: both %s and app/%s define the route root", viewStyles.Page, viewStyles.Page)
+		return "", "", false, fmt.Errorf("bifrost: both %s and app/%s define the route root", rootPageName, appPageName)
 	}
 	if rootPage {
 		return projectRoot, projectRoot, true, nil
@@ -116,7 +181,7 @@ func appRouterHint(projectRoot string, err error) error {
 	if hasPage(projectRoot) || hasMarker(projectRoot) || !hasGoFile(projectRoot) {
 		return err
 	}
-	return fmt.Errorf("%w\nbifrost: %s has route.go but no %s and no app directory; an App Router app needs one of them", err, filepath.ToSlash(projectRoot), viewStyles.Page)
+	return fmt.Errorf("%w\nbifrost: %s has route.go but no %s and no app directory; an App Router app needs one of them", err, filepath.ToSlash(projectRoot), expectedPageNames())
 }
 
 func walkTree(root string, match func(path string, entry os.DirEntry) bool) bool {
@@ -139,7 +204,11 @@ func walkTree(root string, match func(path string, entry os.DirEntry) bool) bool
 
 func hasPage(root string) bool {
 	return walkTree(root, func(_ string, entry os.DirEntry) bool {
-		return !entry.IsDir() && entry.Name() == viewStyles.Page
+		if entry.IsDir() {
+			return false
+		}
+		_, ok := pageFramework(entry.Name())
+		return ok
 	})
 }
 
@@ -220,7 +289,7 @@ func prepareAppRouter(ctx context.Context, projectRoot, routeRoot string, render
 		return appRouter{}, err
 	}
 	if len(routes) == 0 && len(goDirs) == 0 {
-		return appRouter{}, fmt.Errorf("bifrost: no %s or route.go found under %s", viewStyles.Page, routeRoot)
+		return appRouter{}, fmt.Errorf("bifrost: no %s or route.go found under %s", expectedPageNames(), routeRoot)
 	}
 	routes, err = appendNotFoundRoutes(routeRoot, routes)
 	if err != nil {
@@ -312,17 +381,18 @@ func prepareAppRouter(ctx context.Context, projectRoot, routeRoot string, render
 	for index := range goDirs {
 		goDirs[index].Alias = importAlias(aliases, goDirs[index].ImportPath)
 	}
-	pagePatterns := make(map[string]struct{}, len(routes))
+	pagePatterns := make(map[string]appRoute, len(routes))
 	for _, route := range routes {
-		pagePatterns[route.Pattern] = struct{}{}
+		pagePatterns[route.Pattern] = route
 	}
 	for _, directory := range goDirs {
-		if _, exists := pagePatterns[directory.Pattern]; !exists {
+		route, exists := pagePatterns[directory.Pattern]
+		if !exists {
 			continue
 		}
 		for _, method := range directory.HTTPMethods {
 			if method == "Get" || method == "Head" {
-				return appRouter{}, fmt.Errorf("bifrost: %s in %s/route.go conflicts with %s", method, directory.Directory, viewStyles.Page)
+				return appRouter{}, fmt.Errorf("bifrost: %s in %s/route.go conflicts with %s", method, directory.Directory, routeFramework(route).Names().Page)
 			}
 		}
 	}
@@ -384,15 +454,17 @@ func discoverRoutes(root string) ([]appRoute, error) {
 		if entry.IsDir() {
 			return nil
 		}
-		if entry.Name() != viewStyles.Page {
-			if !isRouteView(entry.Name()) || !hasHeadExport(filePath) {
+		fw, isPage := pageFramework(entry.Name())
+		if !isPage {
+			viewFW, ok := routeViewFramework(entry.Name())
+			if !ok || !hasHeadExport(filePath) {
 				return nil
 			}
 			relative, err := filepath.Rel(root, filePath)
 			if err != nil {
 				return err
 			}
-			return fmt.Errorf("bifrost: %s exports Head; keep it in %s", filepath.ToSlash(relative), viewStyles.Page)
+			return fmt.Errorf("bifrost: %s exports Head; keep it in %s", filepath.ToSlash(relative), viewFW.Names().Page)
 		}
 		directory := filepath.Dir(filePath)
 		relative, err := filepath.Rel(root, directory)
@@ -403,11 +475,12 @@ func discoverRoutes(root string) ([]appRoute, error) {
 		if err != nil {
 			return fmt.Errorf("bifrost: route %s: %w", filepath.ToSlash(relative), err)
 		}
+		viewPath := filepath.ToSlash(strings.TrimPrefix(filePath, root+string(filepath.Separator)))
 		if previous := patterns[pattern]; previous != "" {
-			return fmt.Errorf("bifrost: duplicate route %q from %s and %s", pattern, previous, filepath.ToSlash(relative))
+			return fmt.Errorf("bifrost: duplicate route %q from %s and %s", pattern, previous, viewPath)
 		}
-		patterns[pattern] = filepath.ToSlash(relative)
-		route := appRoute{Directory: filepath.ToSlash(relative), Pattern: pattern, Params: params, View: filepath.ToSlash(strings.TrimPrefix(filePath, root+string(filepath.Separator))), HasHead: hasHeadExport(filePath)}
+		patterns[pattern] = viewPath
+		route := appRoute{Directory: filepath.ToSlash(relative), Pattern: pattern, Params: params, View: viewPath, Framework: fw, HasHead: hasHeadExport(filePath)}
 		if _, err := os.Stat(filepath.Join(directory, "page.go")); err == nil {
 			route.PageGo = true
 			route.ImportPath = filepath.ToSlash(relative)
@@ -426,6 +499,17 @@ func discoverRoutes(root string) ([]appRoute, error) {
 }
 
 func appendNotFoundRoutes(root string, routes []appRoute) ([]appRoute, error) {
+	pageFWByDir := make(map[string]string, len(routes))
+	for _, route := range routes {
+		if !route.NotFoundPage {
+			pageFWByDir[route.Directory] = routeFramework(route).Name()
+		}
+	}
+	type candidate struct {
+		view string
+		fw   view.Framework
+	}
+	byDir := make(map[string][]candidate)
 	err := filepath.WalkDir(root, func(filePath string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -435,23 +519,60 @@ func appendNotFoundRoutes(root string, routes []appRoute) ([]appRoute, error) {
 		} else if skip {
 			return filepath.SkipDir
 		}
-		if entry.IsDir() || entry.Name() != viewStyles.NotFound {
+		if entry.IsDir() {
+			return nil
+		}
+		fw, ok := notFoundFramework(entry.Name())
+		if !ok {
 			return nil
 		}
 		relative, err := filepath.Rel(root, filepath.Dir(filePath))
 		if err != nil {
 			return err
 		}
-		base, _, err := routePattern(relative)
-		if err != nil {
-			return err
-		}
-		pattern := strings.TrimSuffix(base, "/{$}") + "/{path...}"
-		routes = append(routes, appRoute{Directory: filepath.ToSlash(relative), Pattern: pattern, View: filepath.ToSlash(strings.TrimPrefix(filePath, root+string(filepath.Separator))), NotFoundPage: true})
+		dir := filepath.ToSlash(relative)
+		byDir[dir] = append(byDir[dir], candidate{
+			view: filepath.ToSlash(strings.TrimPrefix(filePath, root+string(filepath.Separator))),
+			fw:   fw,
+		})
 		return nil
 	})
 	if err != nil {
 		return nil, err
+	}
+	dirs := make([]string, 0, len(byDir))
+	for dir := range byDir {
+		dirs = append(dirs, dir)
+	}
+	slices.Sort(dirs)
+	layers := activeViewLayers()
+	for _, dir := range dirs {
+		candidates := byDir[dir]
+		chosen := candidates[0]
+		if preferred := pageFWByDir[dir]; preferred != "" {
+			for _, item := range candidates {
+				if item.fw.Name() == preferred {
+					chosen = item
+					break
+				}
+			}
+		} else {
+		pickLayer:
+			for _, fw := range layers {
+				for _, item := range candidates {
+					if item.fw.Name() == fw.Name() {
+						chosen = item
+						break pickLayer
+					}
+				}
+			}
+		}
+		base, _, err := routePattern(dir)
+		if err != nil {
+			return nil, err
+		}
+		pattern := strings.TrimSuffix(base, "/{$}") + "/{path...}"
+		routes = append(routes, appRoute{Directory: dir, Pattern: pattern, View: chosen.view, Framework: chosen.fw, NotFoundPage: true})
 	}
 	slices.SortFunc(routes, func(a, b appRoute) int { return strings.Compare(a.Pattern, b.Pattern) })
 	return routes, nil
@@ -506,18 +627,20 @@ func writeViews(projectRoot, routeRoot string, routes []appRoute) error {
 	if err := os.MkdirAll(views, 0o755); err != nil {
 		return err
 	}
-	needsMetadata := false
+	metadataFrameworks := make(map[string]view.Framework)
 	for index := range routes {
-		wrappers := inheritedWrappers(routeRoot, routes[index].Directory)
+		fw := routeFramework(routes[index])
+		names := fw.Names()
+		wrappers := inheritedWrappers(routeRoot, routes[index].Directory, fw)
 		layouts := make([]string, 0, len(wrappers))
 		for _, wrapper := range wrappers {
 			if !wrapper.Template {
 				layouts = append(layouts, wrapper.Path)
 			}
 		}
-		errors := inheritedFiles(routeRoot, routes[index].Directory, viewStyles.Error)
-		notFound := inheritedFiles(routeRoot, routes[index].Directory, viewStyles.NotFound)
-		loadings := inheritedFiles(routeRoot, routes[index].Directory, viewStyles.Loading)
+		errors := inheritedFiles(routeRoot, routes[index].Directory, names.Error)
+		notFound := inheritedFiles(routeRoot, routes[index].Directory, names.NotFound)
+		loadings := inheritedFiles(routeRoot, routes[index].Directory, names.Loading)
 		if routes[index].NotFoundPage {
 			errors = nil
 			notFound = nil
@@ -542,7 +665,7 @@ func writeViews(projectRoot, routeRoot string, routes []appRoute) error {
 		if routes[index].NotFoundPage {
 			pageExport = "NotFound"
 		}
-		pageImport, err := sourceImport(pageView, pageExport, "RoutePage")
+		pageImport, err := sourceImport(pageView, pageExport, "RoutePage", fw)
 		if err != nil {
 			return err
 		}
@@ -559,14 +682,14 @@ func writeViews(projectRoot, routeRoot string, routes []appRoute) error {
 			spec.Metadata = append(spec.Metadata, view.Metadata{Import: view.Import{Path: source.View, Name: name, As: local}, Generate: source.Generate})
 		}
 		if len(metadata) > 0 {
-			needsMetadata = true
+			metadataFrameworks[fw.Name()] = fw
 		}
 		for wrapperIndex, wrapper := range wrappers {
 			name := "Layout"
 			if wrapper.Template {
 				name = "Template"
 			}
-			imported, err := sourceImport(wrapper.Path, name, fmt.Sprintf("%s%d", name, wrapperIndex))
+			imported, err := sourceImport(wrapper.Path, name, fmt.Sprintf("%s%d", name, wrapperIndex), fw)
 			if err != nil {
 				return err
 			}
@@ -574,33 +697,33 @@ func writeViews(projectRoot, routeRoot string, routes []appRoute) error {
 			spec.Wrappers = append(spec.Wrappers, view.Wrapper{Import: imported, Key: key, Template: wrapper.Template})
 		}
 		for errorIndex, errorView := range routes[index].ErrorViews {
-			imported, err := sourceImport(errorView, "Error", fmt.Sprintf("ErrorPage%d", errorIndex))
+			imported, err := sourceImport(errorView, "Error", fmt.Sprintf("ErrorPage%d", errorIndex), fw)
 			if err != nil {
 				return err
 			}
 			spec.Errors = append(spec.Errors, imported)
 		}
 		if routes[index].NotFoundView != "" {
-			imported, err := sourceImport(routes[index].NotFoundView, "NotFound", "NotFound")
+			imported, err := sourceImport(routes[index].NotFoundView, "NotFound", "NotFound", fw)
 			if err != nil {
 				return err
 			}
 			spec.NotFound = &imported
 		}
 		if routes[index].LoadingView != "" {
-			imported, err := sourceImport(routes[index].LoadingView, "Loading", "RouteLoading")
+			imported, err := sourceImport(routes[index].LoadingView, "Loading", "RouteLoading", fw)
 			if err != nil {
 				return err
 			}
 			spec.Loading = &imported
 		}
-		output, err := viewLayer.ViewModule(spec)
+		output, err := fw.ViewModule(spec)
 		if err != nil {
 			return err
 		}
 		ext := output.Ext
 		if ext == "" {
-			ext = viewLayer.Extension()
+			ext = fw.Extension()
 		}
 		name := fmt.Sprintf("page-%d%s", index, ext)
 		if err := os.WriteFile(filepath.Join(views, name), []byte(output.Main), 0o644); err != nil {
@@ -620,20 +743,20 @@ func writeViews(projectRoot, routeRoot string, routes []appRoute) error {
 			routes[index].View = ".bifrost/views/" + navName
 		}
 	}
-	if needsMetadata {
-		if err := os.WriteFile(filepath.Join(views, viewStyles.Metadata), []byte(viewLayer.MetadataModule()), 0o644); err != nil {
+	for _, fw := range metadataFrameworks {
+		if err := os.WriteFile(filepath.Join(views, fw.Names().Metadata), []byte(fw.MetadataModule()), 0o644); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func sourceImport(filePath, name, local string) (view.Import, error) {
+func sourceImport(filePath, name, local string, fw view.Framework) (view.Import, error) {
 	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return view.Import{}, err
 	}
-	defaultExport := defaultExportPattern.Match(data) || (viewLayer.DefaultExports() && strings.HasSuffix(filePath, viewLayer.Extension()))
+	defaultExport := defaultExportPattern.Match(data) || (fw.DefaultExports() && strings.HasSuffix(filePath, fw.Extension()))
 	return view.Import{Path: filePath, Name: name, As: local, Default: defaultExport}, nil
 }
 
@@ -661,11 +784,8 @@ func hasHeadExport(filePath string) bool {
 }
 
 func isRouteView(name string) bool {
-	switch name {
-	case viewStyles.Layout, viewStyles.Template, viewStyles.Error, viewStyles.NotFound, viewStyles.Loading:
-		return true
-	}
-	return false
+	_, ok := routeViewFramework(name)
+	return ok
 }
 
 func hasMetadataExport(filePath string) bool {
@@ -692,13 +812,14 @@ func metadataSources(views []string) ([]metadataSource, error) {
 	return sources, nil
 }
 
-func inheritedWrappers(root, directory string) []viewWrapper {
+func inheritedWrappers(root, directory string, fw view.Framework) []viewWrapper {
+	names := fw.Names()
 	var wrappers []viewWrapper
 	appendDirectory := func(current string) {
-		for _, name := range []string{viewStyles.Layout, viewStyles.Template} {
+		for _, name := range []string{names.Layout, names.Template} {
 			path := filepath.Join(root, current, name)
 			if fileExists(path) {
-				wrappers = append(wrappers, viewWrapper{Path: path, Template: name == viewStyles.Template})
+				wrappers = append(wrappers, viewWrapper{Path: path, Template: name == names.Template})
 			}
 		}
 	}
@@ -756,8 +877,10 @@ func privateDirectory(directory string) error {
 		if walkErr != nil || offender != "" {
 			return walkErr
 		}
-		if !entry.IsDir() && (entry.Name() == viewStyles.Page || entry.Name() == "route.go") {
-			offender = filePath
+		if !entry.IsDir() {
+			if _, isPage := pageFramework(entry.Name()); isPage || entry.Name() == "route.go" {
+				offender = filePath
+			}
 		}
 		return nil
 	})
@@ -1048,8 +1171,34 @@ func directoryContains(parent, child string) bool {
 	return parent == "." || parent == child || strings.HasPrefix(child, parent+"/")
 }
 
+func primaryRouteFramework(routes []appRoute) view.Framework {
+	if len(routes) == 0 {
+		return viewLayer
+	}
+	first := routeFramework(routes[0])
+	allSame := true
+	hasDefault := false
+	for _, route := range routes {
+		fw := routeFramework(route)
+		if fw.Name() != first.Name() {
+			allSame = false
+		}
+		if fw.Name() == viewLayer.Name() {
+			hasDefault = true
+		}
+	}
+	if allSame {
+		return first
+	}
+	if hasDefault {
+		return viewLayer
+	}
+	return first
+}
+
 func writeAppRouterMain(root, generated string, routes []appRoute, goDirs []goDir, renderConcurrency, renderQueue int, commandsImport string) error {
-	renderConfig := "Assets: bifrostAssets, Framework: " + strconv.Quote(viewLayer.Name()) + ", "
+	primaryFW := primaryRouteFramework(routes)
+	renderConfig := "Assets: bifrostAssets, Framework: " + strconv.Quote(primaryFW.Name()) + ", "
 	if renderConcurrency > 0 {
 		renderConfig += "RenderConcurrency: " + strconv.Itoa(renderConcurrency) + ", "
 	}
@@ -1063,13 +1212,17 @@ func writeAppRouterMain(root, generated string, routes []appRoute, goDirs []goDi
 	hasSegments := false
 	hasStaticPages := false
 	for index, route := range routes {
+		fwOpt := ""
+		if fw := routeFramework(route); fw.Name() != primaryFW.Name() {
+			fwOpt = ".WithFramework(" + strconv.Quote(fw.Name()) + ")"
+		}
 		if route.NotFoundPage {
 			hasNotFoundPage = true
-			fmt.Fprintf(&declarations, "\t\t\tbifrost.Server(%s, %s, loadNotFound).WithNavigation(),\n", strconv.Quote(route.Pattern), strconv.Quote(route.View))
+			fmt.Fprintf(&declarations, "\t\t\tbifrost.Server(%s, %s, loadNotFound).WithNavigation()%s,\n", strconv.Quote(route.Pattern), strconv.Quote(route.View), fwOpt)
 			continue
 		}
 		if route.Mode == "client" {
-			fmt.Fprintf(&declarations, "\t\t\tbifrost.Client(%s, %s),\n", strconv.Quote(route.Pattern), strconv.Quote(route.View))
+			fmt.Fprintf(&declarations, "\t\t\tbifrost.Client(%s, %s)%s,\n", strconv.Quote(route.Pattern), strconv.Quote(route.View), fwOpt)
 			continue
 		}
 		if route.HasStatic || route.Mode == "static" {
@@ -1082,7 +1235,7 @@ func writeAppRouterMain(root, generated string, routes []appRoute, goDirs []goDi
 				exactPath := exactStaticPath(route.Pattern)
 				fmt.Fprintf(&loaders, "func %s(context.Context) ([]bifrost.StaticPage, error) {\n\treturn enrichStaticPages([]bifrost.StaticPage{{Path: %s}})\n}\n\n", genName, strconv.Quote(exactPath))
 			}
-			fmt.Fprintf(&declarations, "\t\t\tbifrost.Static(%s, %s, %s),\n", strconv.Quote(route.Pattern), strconv.Quote(route.View), genName)
+			fmt.Fprintf(&declarations, "\t\t\tbifrost.Static(%s, %s, %s)%s,\n", strconv.Quote(route.Pattern), strconv.Quote(route.View), genName, fwOpt)
 			continue
 		}
 		hasSegments = hasSegments || slices.ContainsFunc(route.Params, func(param routeParam) bool { return param.Segments })
@@ -1117,7 +1270,7 @@ func writeAppRouterMain(root, generated string, routes []appRoute, goDirs []goDi
 				cache = ".WithCache(" + route.Alias + ".Cache())"
 			}
 		}
-		fmt.Fprintf(&declarations, "\t\t\tbifrost.Server(%s, %s, %s).WithNavigation()%s,\n", strconv.Quote(route.Pattern), strconv.Quote(route.View), loader, cache)
+		fmt.Fprintf(&declarations, "\t\t\tbifrost.Server(%s, %s, %s).WithNavigation()%s%s,\n", strconv.Quote(route.Pattern), strconv.Quote(route.View), loader, cache, fwOpt)
 	}
 	if hasNotFoundPage {
 		fmt.Fprintf(&loaders, "func loadNotFound(r *http.Request) (any, error) {\n\treturn bifrost.PageData{Props: map[string]any{\"pathname\": r.URL.EscapedPath()}, Status: http.StatusNotFound}, nil\n}\n\n")

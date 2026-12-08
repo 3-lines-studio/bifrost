@@ -72,6 +72,7 @@ pub fn js_quote(s: &str) -> String {
 }
 
 impl Framework {
+    #[allow(dead_code)]
     pub fn detect(dir: &Path) -> Self {
         if declares(dir, "svelte") {
             Self::Svelte
@@ -80,6 +81,22 @@ impl Framework {
         } else {
             Self::React
         }
+    }
+
+    pub fn detect_all(dir: &Path) -> Vec<Self> {
+        let mut frameworks = Vec::new();
+        if declares(dir, "react") {
+            frameworks.push(Self::React);
+        } else if declares(dir, "solid-js") {
+            frameworks.push(Self::Solid);
+        }
+        if declares(dir, "svelte") {
+            frameworks.push(Self::Svelte);
+        }
+        if frameworks.is_empty() {
+            frameworks.push(Self::React);
+        }
+        frameworks
     }
 
     pub fn for_name(name: &str) -> Result<Self, String> {
@@ -981,11 +998,16 @@ const SVELTE_NAVIGATION_API: &str = r#"<script module>
   export { default as RouteShell } from "./navigation-shell.svelte";
 
   const routeKey = Symbol.for("bifrost.route");
-
-  let router;
+  const routerKey = Symbol.for("bifrost.router");
 
   export function setRouter(value) {
-    router = value;
+    globalThis[routerKey] = value;
+  }
+
+  function getRouter() {
+    const router = globalThis[routerKey];
+    if (!router) throw new Error("Bifrost navigation requires a mounted App Router app");
+    return router;
   }
 
   export function createShellState(initial) {
@@ -994,18 +1016,15 @@ const SVELTE_NAVIGATION_API: &str = r#"<script module>
   }
 
   export async function navigate(href) {
-    if (!router) throw new Error("Bifrost navigation requires a mounted App Router app");
-    await router.navigate(href);
+    await getRouter().navigate(href);
   }
 
   export async function replace(href) {
-    if (!router) throw new Error("Bifrost navigation requires a mounted App Router app");
-    await router.replace(href);
+    await getRouter().replace(href);
   }
 
   export async function refresh() {
-    if (!router) throw new Error("Bifrost navigation requires a mounted App Router app");
-    await router.refresh();
+    await getRouter().refresh();
   }
 
   export async function submit(target, options = {}) {
@@ -1198,33 +1217,32 @@ type Route = {
   searchParams: Record<string, unknown>;
 };
 
-const route = createContext<Route>({ pathname: "", params: {}, searchParams: {} });
+const route = /*#__PURE__*/ createContext<Route>({ pathname: "", params: {}, searchParams: {} });
 
-let router: Router | undefined;
+const routerKey = Symbol.for("bifrost.router");
 
 export function setRouter(value: Router) {
-  router = value;
+  (globalThis as Record<symbol, unknown>)[routerKey] = value;
+}
+
+function getRouter(): Router {
+  const router = (globalThis as Record<symbol, unknown>)[routerKey] as Router | undefined;
+  if (!router) {
+    throw new Error("Bifrost navigation requires a mounted App Router app");
+  }
+  return router;
 }
 
 export async function navigate(href: string): Promise<void> {
-  if (!router) {
-    throw new Error("Bifrost navigation requires a mounted App Router app");
-  }
-  await router.navigate(href);
+  await getRouter().navigate(href);
 }
 
 export async function replace(href: string): Promise<void> {
-  if (!router) {
-    throw new Error("Bifrost navigation requires a mounted App Router app");
-  }
-  await router.replace(href);
+  await getRouter().replace(href);
 }
 
 export async function refresh(): Promise<void> {
-  if (!router) {
-    throw new Error("Bifrost navigation requires a mounted App Router app");
-  }
-  await router.refresh();
+  await getRouter().refresh();
 }
 
 "#;
@@ -1398,34 +1416,33 @@ export type ShellState = {
 };
 
 const defaultRoute: Route = { pathname: "", params: {}, searchParams: {} };
-const route = createContext<() => Route>(() => defaultRoute);
+const route = /*#__PURE__*/ createContext<() => Route>(() => defaultRoute);
 const Route = route;
 
-let router: Router | undefined;
+const routerKey = Symbol.for("bifrost.router");
 
 export function setRouter(value: Router) {
-  router = value;
+  (globalThis as Record<symbol, unknown>)[routerKey] = value;
+}
+
+function getRouter(): Router {
+  const router = (globalThis as Record<symbol, unknown>)[routerKey] as Router | undefined;
+  if (!router) {
+    throw new Error("Bifrost navigation requires a mounted App Router app");
+  }
+  return router;
 }
 
 export async function navigate(href: string): Promise<void> {
-  if (!router) {
-    throw new Error("Bifrost navigation requires a mounted App Router app");
-  }
-  await router.navigate(href);
+  await getRouter().navigate(href);
 }
 
 export async function replace(href: string): Promise<void> {
-  if (!router) {
-    throw new Error("Bifrost navigation requires a mounted App Router app");
-  }
-  await router.replace(href);
+  await getRouter().replace(href);
 }
 
 export async function refresh(): Promise<void> {
-  if (!router) {
-    throw new Error("Bifrost navigation requires a mounted App Router app");
-  }
-  await router.refresh();
+  await getRouter().refresh();
 }
 
 "#;

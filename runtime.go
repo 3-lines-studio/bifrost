@@ -120,13 +120,20 @@ func compileRuntime(app *App, assets fs.FS, manifest *compiledManifest, render r
 	for pattern, builtRoute := range manifest.routes {
 		declaration := declarations[pattern]
 		view := manifest.views[builtRoute.ViewID]
+		viewFW := fw
+		if view.Framework != "" {
+			viewFW, err = viewlayer.For(view.Framework)
+			if err != nil {
+				return nil, fmt.Errorf("bifrost: compile route %q framework: %w", pattern, err)
+			}
+		}
 		clientAssets := view.Client
 		serverEntry := ""
 		if view.Server != nil {
 			serverEntry = view.Server.Entry.Path
 		}
 		if devDir != "" {
-			clientName, serverName := fw.EntryFiles(view.ID)
+			clientName, serverName := viewFW.EntryFiles(view.ID)
 			clientFile := filepath.Join(devDir, "entries", clientName)
 			clientModule := (&url.URL{Path: dochtml.DevPrefix + "@fs" + filepath.ToSlash(clientFile)}).EscapedPath()
 			clientAssets = protocol.AssetSet{Entry: protocol.FileRef{Path: clientModule}}
@@ -135,7 +142,7 @@ func compileRuntime(app *App, assets fs.FS, manifest *compiledManifest, render r
 				serverEntry = (&url.URL{Path: "/@fs" + filepath.ToSlash(serverFile)}).EscapedPath()
 			}
 		}
-		shell, err := dochtml.NewShellWithBase(clientAssets, fw, assetBase)
+		shell, err := dochtml.NewShellWithBase(clientAssets, viewFW, assetBase)
 		if err != nil {
 			return nil, fmt.Errorf("bifrost: compile route %q shell: %w", pattern, err)
 		}

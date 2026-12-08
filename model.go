@@ -194,6 +194,8 @@ func cloneHooks(src registeredHooks) registeredHooks {
 func validateRoutes(sourceRoot string, framework viewlayer.Framework, routes []Route) ([]Route, error) {
 	normalized := make([]Route, len(routes))
 	seen := make(map[string]struct{}, len(routes))
+	hasReact := false
+	hasSolid := false
 
 	for i, route := range routes {
 		if route.kind == routeInvalid {
@@ -207,7 +209,30 @@ func validateRoutes(sourceRoot string, framework viewlayer.Framework, routes []R
 		}
 		seen[route.pattern] = struct{}{}
 
-		view, err := normalizeView(sourceRoot, framework, route.view)
+		routeFW := framework
+		if route.framework != "" {
+			var err error
+			routeFW, err = viewlayer.For(route.framework)
+			if err != nil {
+				return nil, fmt.Errorf("bifrost: route %q: %w", route.pattern, err)
+			}
+			if routeFW.Name() == framework.Name() {
+				route.framework = ""
+			} else {
+				route.framework = routeFW.Name()
+			}
+		}
+		switch routeFW.Name() {
+		case "react":
+			hasReact = true
+		case "solid":
+			hasSolid = true
+		}
+		if hasReact && hasSolid {
+			return nil, errors.New(`bifrost: cannot mix "react" and "solid" routes in the same app`)
+		}
+
+		view, err := normalizeView(sourceRoot, routeFW, route.view)
 		if err != nil {
 			return nil, fmt.Errorf("bifrost: route %q: %w", route.pattern, err)
 		}
@@ -309,6 +334,7 @@ func makeBuildSpec(framework string, routes []Route) (protocol.Spec, string, err
 			Pattern:    route.pattern,
 			View:       route.view,
 			Kind:       route.kind.String(),
+			Framework:  route.framework,
 			Navigation: route.navigation,
 		}
 	}

@@ -110,34 +110,33 @@ export type ShellState = {
 };
 
 const defaultRoute: Route = { pathname: "", params: {}, searchParams: {} };
-const route = createContext<() => Route>(() => defaultRoute);
+const route = /*#__PURE__*/ createContext<() => Route>(() => defaultRoute);
 const Route = route;
 
-let router: Router | undefined;
+const routerKey = Symbol.for("bifrost.router");
 
 export function setRouter(value: Router) {
-  router = value;
+  (globalThis as Record<symbol, unknown>)[routerKey] = value;
+}
+
+function getRouter(): Router {
+  const router = (globalThis as Record<symbol, unknown>)[routerKey] as Router | undefined;
+  if (!router) {
+    throw new Error("Bifrost navigation requires a mounted App Router app");
+  }
+  return router;
 }
 
 export async function navigate(href: string): Promise<void> {
-  if (!router) {
-    throw new Error("Bifrost navigation requires a mounted App Router app");
-  }
-  await router.navigate(href);
+  await getRouter().navigate(href);
 }
 
 export async function replace(href: string): Promise<void> {
-  if (!router) {
-    throw new Error("Bifrost navigation requires a mounted App Router app");
-  }
-  await router.replace(href);
+  await getRouter().replace(href);
 }
 
 export async function refresh(): Promise<void> {
-  if (!router) {
-    throw new Error("Bifrost navigation requires a mounted App Router app");
-  }
-  await router.refresh();
+  await getRouter().refresh();
 }
 
 ` + submitHelperTS + `

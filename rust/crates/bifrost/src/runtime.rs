@@ -78,6 +78,7 @@ pub struct RouteDecl {
     pub pattern: String,
     pub view: String,
     pub kind: RouteKind,
+    pub framework: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1775,9 +1776,25 @@ pub async fn compile_runtime(
         let view = views_by_id
             .get(built.view_id.as_str())
             .ok_or_else(|| Error::new(format!("manifest missing view {}", built.view_id)))?;
+        let declared_fw = decl
+            .framework
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(framework);
+        let view_fw = if view.framework.is_empty() {
+            framework
+        } else {
+            view.framework.as_str()
+        };
+        if view_fw != declared_fw {
+            return Err(Error::new(format!(
+                "manifest route {} view framework {:?} does not match app framework {:?}",
+                decl.pattern, view_fw, declared_fw
+            )));
+        }
 
         let (mut shell, server_entry) = if let Some(ref dev) = dev_dir {
-            let (client_name, server_name) = entry_files_for_framework(framework, &view.id);
+            let (client_name, server_name) = entry_files_for_framework(view_fw, &view.id);
             let client_path = format!("{DEV_PREFIX}@fs{dev}/entries/{client_name}");
             let server_path = format!("/@fs{dev}/entries/{server_name}");
             let dev_assets = crate::protocol::AssetSet {
@@ -1790,11 +1807,11 @@ pub async fn compile_runtime(
                 imports: vec![],
             };
             (
-                Shell::new_for_framework(&dev_assets, "", framework)?,
+                Shell::new_for_framework(&dev_assets, "", view_fw)?,
                 server_path,
             )
         } else {
-            let shell = Shell::new_for_framework(&view.client, &asset_base, framework)?;
+            let shell = Shell::new_for_framework(&view.client, &asset_base, view_fw)?;
             let entry = view
                 .server
                 .as_ref()

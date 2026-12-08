@@ -431,8 +431,8 @@ fn watch_stamp(project_root: &Path, route_root: Option<&Path>) -> Result<String,
     let Some(r_root) = route_root else {
         return Ok(stamp);
     };
-    let fw = Framework::detect(project_root);
-    let route_stamp = app_router_view_stamp(r_root, fw)?;
+    let frameworks = Framework::detect_all(project_root);
+    let route_stamp = app_router_view_stamp(r_root, &frameworks)?;
     Ok(format!("{stamp}|{route_stamp}"))
 }
 

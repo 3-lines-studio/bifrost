@@ -104,6 +104,7 @@ async fn streaming_ssr_hooks_and_asset_headers() {
             pattern: "/".into(),
             view: "pages/home.svelte".into(),
             kind: "server".into(),
+            framework: String::new(),
             navigation: false,
         }],
     )

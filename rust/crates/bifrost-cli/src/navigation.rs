@@ -1,6 +1,6 @@
 use crate::builder::{ViewPlan, resolve_source_file};
 use crate::view::{Framework, js_quote};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -12,6 +12,28 @@ pub struct ClientRoute {
     pub rank: Vec<u8>,
 }
 
+pub fn used_frameworks(plans: &[ViewPlan], fallback: Framework) -> Vec<Framework> {
+    let mut seen: BTreeMap<&'static str, Framework> = BTreeMap::new();
+    for plan in plans {
+        seen.insert(plan.framework.name(), plan.framework);
+    }
+    if seen.is_empty() {
+        return vec![fallback];
+    }
+    seen.into_values().collect()
+}
+
+pub fn navigation_file(fw: Framework, multi: bool) -> String {
+    if !multi {
+        return "navigation.tsx".to_string();
+    }
+    if fw == Framework::Svelte {
+        "navigation-svelte.ts".to_string()
+    } else {
+        format!("navigation-{}.tsx", fw.name())
+    }
+}
+
 pub fn write_navigation(
     source_root: &Path,
     output: &Path,
@@ -20,26 +42,8 @@ pub fn write_navigation(
     fw: Framework,
 ) -> Result<(), String> {
     let entries_dir = output.join("entries");
-    for (name, content) in fw.navigation_files() {
-        fs::write(entries_dir.join(name), content)
-            .map_err(|e| format!("bifrost: write navigation file {name}: {e}"))?;
-    }
-    let mut modules = String::new();
-    for plan in plans {
-        if !plan.navigation {
-            continue;
-        }
-        let source = resolve_source_file(source_root, &plan.source)?;
-        let slash = path_to_slash(&source);
-        modules.push_str(&format!(
-            "{}: () => import({}),\n",
-            js_quote(&plan.id),
-            js_quote(&slash)
-        ));
-    }
-    if modules.is_empty() {
-        return Ok(());
-    }
+    let frameworks = used_frameworks(plans, fw);
+    let multi = frameworks.len() > 1;
     let mut table = String::new();
     for route in routes {
         let params: Vec<String> = route.params.iter().map(|p| js_quote(p)).collect();
@@ -50,17 +54,40 @@ pub fn write_navigation(
             js_quote(&route.id)
         ));
     }
-    let client = NAVIGATION_CLIENT.replacen(
-        "./navigation-api",
-        &format!("./{}", fw.navigation_api_file()),
-        1,
-    );
-    let source = format!(
-        "{}const routes = [\n{table}];\nconst modules = {{\n{modules}}};\n{client}",
-        fw.navigation_runtime()
-    );
-    fs::write(entries_dir.join("navigation.tsx"), source)
-        .map_err(|e| format!("bifrost: write navigation.tsx: {e}"))?;
+    for item in frameworks {
+        for (name, content) in item.navigation_files() {
+            fs::write(entries_dir.join(name), content)
+                .map_err(|e| format!("bifrost: write navigation file {name}: {e}"))?;
+        }
+        let mut modules = String::new();
+        for plan in plans {
+            if !plan.navigation || plan.framework != item {
+                continue;
+            }
+            let source = resolve_source_file(source_root, &plan.source)?;
+            let slash = path_to_slash(&source);
+            modules.push_str(&format!(
+                "{}: () => import({}),\n",
+                js_quote(&plan.id),
+                js_quote(&slash)
+            ));
+        }
+        if modules.is_empty() {
+            continue;
+        }
+        let client = NAVIGATION_CLIENT.replacen(
+            "./navigation-api",
+            &format!("./{}", item.navigation_api_file()),
+            1,
+        );
+        let source = format!(
+            "{}const routes = [\n{table}];\nconst modules = {{\n{modules}}};\n{client}",
+            item.navigation_runtime()
+        );
+        let nav_name = navigation_file(item, multi);
+        fs::write(entries_dir.join(&nav_name), source)
+            .map_err(|e| format!("bifrost: write {nav_name}: {e}"))?;
+    }
     Ok(())
 }
 
@@ -275,6 +302,12 @@ export function start(page) {
       for (let node = headStart.nextSibling; node !== headEnd; node = node.nextSibling) {
         if (node instanceof Element && node.matches("base, meta[http-equiv]")) {
           throw new Error("Head requires document navigation");
+        }
+      }
+      if (mode !== "refresh" && url.pathname !== renderedURL.pathname) {
+        const matched = matchRoute(url.pathname);
+        if (matched && !Object.hasOwn(modules, matched.id)) {
+          throw new Error("Cross-framework navigation requires document navigation");
         }
       }
       const responsePromise = fetch(url, {
@@ -529,6 +562,7 @@ mod tests {
             id: "v0".to_string(),
             source: "page.svelte".to_string(),
             mode: "client".to_string(),
+            framework: Framework::Svelte,
             client_file: std::path::PathBuf::new(),
             server_file: None,
             navigation: false,
@@ -538,6 +572,57 @@ mod tests {
         assert!(entries.join("navigation-api.svelte").exists());
         assert!(entries.join("navigation-shell.svelte").exists());
         assert!(!entries.join("navigation.tsx").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_navigation_splits_routers_for_mixed_frameworks() {
+        let dir = std::env::temp_dir().join(format!(
+            "bifrost-nav-mixed-test-{}",
+            std::process::id()
+        ));
+        let entries = dir.join("entries");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&entries).unwrap();
+        fs::write(dir.join("home.tsx"), "export default function Page() { return null }\n").unwrap();
+        fs::write(dir.join("about.svelte"), "<main>About</main>\n").unwrap();
+
+        let plans = vec![
+            ViewPlan {
+                id: "v-react".to_string(),
+                source: "home.tsx".to_string(),
+                mode: "hydrate".to_string(),
+                framework: Framework::React,
+                client_file: entries.join("v-react-client.tsx"),
+                server_file: Some(entries.join("v-react-server.tsx")),
+                navigation: true,
+            },
+            ViewPlan {
+                id: "v-svelte".to_string(),
+                source: "about.svelte".to_string(),
+                mode: "hydrate".to_string(),
+                framework: Framework::Svelte,
+                client_file: entries.join("v-svelte-client.ts"),
+                server_file: Some(entries.join("v-svelte-server.ts")),
+                navigation: true,
+            },
+        ];
+        let mut nav_views = HashMap::new();
+        nav_views.insert("/{$}".to_string(), "v-react".to_string());
+        nav_views.insert("/about".to_string(), "v-svelte".to_string());
+        let routes = client_routes(&nav_views, &HashMap::new());
+
+        write_navigation(&dir, &dir, &plans, &routes, Framework::React).unwrap();
+
+        let react_router = fs::read_to_string(entries.join("navigation-react.tsx")).unwrap();
+        let svelte_router = fs::read_to_string(entries.join("navigation-svelte.ts")).unwrap();
+        assert!(react_router.contains("home.tsx") && !react_router.contains("about.svelte"));
+        assert!(react_router.contains("\"^/about$\""));
+        assert!(svelte_router.contains("about.svelte") && !svelte_router.contains("home.tsx"));
+        assert!(svelte_router.contains("\"^/$\""));
+        assert!(entries.join("navigation-api.ts").exists());
+        assert!(entries.join("navigation-api.svelte").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

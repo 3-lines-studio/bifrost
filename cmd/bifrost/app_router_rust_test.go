@@ -81,3 +81,39 @@ func TestPrepareRustAppRouterGeneratesEntryAndValidatesConflicts(t *testing.T) {
 		t.Fatalf("expected GET conflict error, got %v", err)
 	}
 }
+
+func TestPrepareRustAppRouterMixesReactAndSvelte(t *testing.T) {
+	t.Cleanup(func() { useFramework(t.TempDir()) })
+	root := t.TempDir()
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustWrite("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
+	mustWrite("package.json", `{"dependencies":{"react":"19.2.4","react-dom":"19.2.4","svelte":"^5.0.0"}}`)
+	mustWrite("app/page.tsx", "export default function Page() { return <h1>React</h1> }\n")
+	mustWrite("app/about/page.svelte", "<h1>Svelte</h1>\n")
+
+	routeRoot, ok := isRustAppRouter(root)
+	if !ok {
+		t.Fatal("expected mixed Rust App Router detection")
+	}
+	if _, err := prepareRustAppRouter(root, routeRoot, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := os.ReadFile(filepath.Join(root, ".bifrost", "app", "app_router.rs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(entry)
+	if !strings.Contains(text, `.framework("react")`) || !strings.Contains(text, `.with_framework("svelte")`) {
+		t.Fatalf("generated app_router.rs missing mixed framework wiring:\n%s", text)
+	}
+}

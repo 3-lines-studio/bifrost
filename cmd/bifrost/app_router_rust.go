@@ -209,7 +209,7 @@ func prepareRustAppRouter(projectRoot, routeRoot string, renderConcurrency, rend
 		return appRouter{}, err
 	}
 	if len(routes) == 0 && len(rustDirs) == 0 {
-		return appRouter{}, fmt.Errorf("bifrost: no %s or route.rs found under %s", viewStyles.Page, routeRoot)
+		return appRouter{}, fmt.Errorf("bifrost: no %s or route.rs found under %s", expectedPageNames(), routeRoot)
 	}
 	routes, err = appendNotFoundRoutes(routeRoot, routes)
 	if err != nil {
@@ -259,17 +259,18 @@ func prepareRustAppRouter(projectRoot, routeRoot string, renderConcurrency, rend
 		pageFiles[i] = pageRS
 	}
 
-	pagePatterns := make(map[string]struct{}, len(routes))
+	pagePatterns := make(map[string]appRoute, len(routes))
 	for _, route := range routes {
-		pagePatterns[route.Pattern] = struct{}{}
+		pagePatterns[route.Pattern] = route
 	}
 	for _, directory := range rustDirs {
-		if _, exists := pagePatterns[directory.Pattern]; !exists {
+		route, exists := pagePatterns[directory.Pattern]
+		if !exists {
 			continue
 		}
 		for _, method := range directory.HTTPMethods {
 			if method == "get" || method == "head" {
-				return appRouter{}, fmt.Errorf("bifrost: %s in %s/route.rs conflicts with %s", method, directory.Directory, viewStyles.Page)
+				return appRouter{}, fmt.Errorf("bifrost: %s in %s/route.rs conflicts with %s", method, directory.Directory, routeFramework(route).Names().Page)
 			}
 		}
 	}
@@ -356,9 +357,10 @@ func writeRustAppRouterEntry(
 	if serverMeta.File != "" && (serverMeta.HasConfigure || serverMeta.HasServe) {
 		fmt.Fprintf(&out, "#[allow(dead_code)]\n#[path = %s]\nmod __bifrost_server;\n", strconv.Quote(serverMeta.File))
 	}
+	primaryFW := primaryRouteFramework(routes)
 	out.WriteString("\n#[tokio::main]\nasync fn main() -> Result<(), Box<dyn std::error::Error>> {\n")
 	fmt.Fprintf(&out, "    let mut builder = bifrost::Bifrost::builder()\n        .framework(%s)\n        .source_root(%s)\n        .assets(&BIFROST_ASSETS);\n",
-		strconv.Quote(viewLayer.Name()), strconv.Quote(projectRoot))
+		strconv.Quote(primaryFW.Name()), strconv.Quote(projectRoot))
 	if renderConcurrency > 0 {
 		fmt.Fprintf(&out, "    builder = builder.render_concurrency(%d);\n", renderConcurrency)
 	}
@@ -367,26 +369,30 @@ func writeRustAppRouterEntry(
 	}
 
 	for i, route := range routes {
+		fwOpt := ""
+		if fw := routeFramework(route); fw.Name() != primaryFW.Name() {
+			fwOpt = ".with_framework(" + strconv.Quote(fw.Name()) + ")"
+		}
 		if route.NotFoundPage {
 			fmt.Fprintf(&out, "    builder = builder.server_raw(%s, %s, std::sync::Arc::new(|req: axum::extract::Request| {\n", strconv.Quote(route.Pattern), strconv.Quote(route.View))
 			out.WriteString("        Box::pin(async move {\n")
 			out.WriteString("            bifrost::app_router::not_found_page(req.uri().path())\n")
 			out.WriteString("        })\n")
-			out.WriteString("    })).with_navigation();\n")
+			fmt.Fprintf(&out, "    })).with_navigation()%s;\n", fwOpt)
 			continue
 		}
 		if route.Mode == "client" {
-			fmt.Fprintf(&out, "    builder = builder.client(%s, %s);\n", strconv.Quote(route.Pattern), strconv.Quote(route.View))
+			fmt.Fprintf(&out, "    builder = builder.client(%s, %s)%s;\n", strconv.Quote(route.Pattern), strconv.Quote(route.View), fwOpt)
 			continue
 		}
 		if route.HasStatic || route.Mode == "static" {
 			if route.HasStatic {
-				fmt.Fprintf(&out, "    builder = builder.static_pages(%s, %s, || async {\n        bifrost::app_router::enrich_static_pages(__bifrost_page_%d::static_pages().await?)\n    });\n",
-					strconv.Quote(route.Pattern), strconv.Quote(route.View), i)
+				fmt.Fprintf(&out, "    builder = builder.static_pages(%s, %s, || async {\n        bifrost::app_router::enrich_static_pages(__bifrost_page_%d::static_pages().await?)\n    })%s;\n",
+					strconv.Quote(route.Pattern), strconv.Quote(route.View), i, fwOpt)
 			} else {
 				exactPath := exactStaticPath(route.Pattern)
-				fmt.Fprintf(&out, "    builder = builder.static_pages(%s, %s, || async {\n        bifrost::app_router::enrich_static_pages(vec![bifrost::StaticPage::new(%s)])\n    });\n",
-					strconv.Quote(route.Pattern), strconv.Quote(route.View), strconv.Quote(exactPath))
+				fmt.Fprintf(&out, "    builder = builder.static_pages(%s, %s, || async {\n        bifrost::app_router::enrich_static_pages(vec![bifrost::StaticPage::new(%s)])\n    })%s;\n",
+					strconv.Quote(route.Pattern), strconv.Quote(route.View), strconv.Quote(exactPath), fwOpt)
 			}
 			continue
 		}
@@ -430,7 +436,7 @@ func writeRustAppRouterEntry(
 			fmt.Fprintf(&out, "            bifrost::app_router::empty_request_page(&pathname, raw_query.as_deref(), &params_vec, %d)\n", errFallbacks)
 		}
 		out.WriteString("        })\n")
-		out.WriteString("    })).with_navigation();\n")
+		fmt.Fprintf(&out, "    })).with_navigation()%s;\n", fwOpt)
 		if pageMetas[i].Cache != "" {
 			fmt.Fprintf(&out, "    builder = builder.with_cache(%s);\n", strconv.Quote(pageMetas[i].Cache))
 		}

@@ -73,6 +73,7 @@ type Route struct {
 	pattern      string
 	view         string
 	kind         routeKind
+	framework    string
 	load         Loader
 	generate     Generator
 	navigation   bool
@@ -116,6 +117,13 @@ func Client(pattern, view string) Route {
 
 func (r Route) WithNavigation() Route {
 	r.navigation = true
+	return r
+}
+
+// WithFramework overrides the view framework ("react", "solid", or "svelte")
+// for this route when mixing frameworks in one application.
+func (r Route) WithFramework(framework string) Route {
+	r.framework = framework
 	return r
 }
 

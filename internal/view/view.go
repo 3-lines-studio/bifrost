@@ -89,6 +89,23 @@ func Detect(dir string) Framework {
 	}
 }
 
+func DetectAll(dir string) []Framework {
+	var frameworks []Framework
+	switch {
+	case Declares(dir, "react"):
+		frameworks = append(frameworks, React{})
+	case Declares(dir, "solid-js"):
+		frameworks = append(frameworks, Solid{})
+	}
+	if Declares(dir, "svelte") {
+		frameworks = append(frameworks, Svelte{})
+	}
+	if len(frameworks) == 0 {
+		return []Framework{React{}}
+	}
+	return frameworks
+}
+
 func For(name string) (Framework, error) {
 	switch name {
 	case "", "react":

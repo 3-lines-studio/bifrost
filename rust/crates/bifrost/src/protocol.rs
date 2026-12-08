@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Shared wire schema version matching Go's `internal/protocol.Schema`.
 pub const SCHEMA: u32 = 5;
@@ -22,6 +23,8 @@ pub struct RouteSpec {
     pub pattern: String,
     pub view: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub framework: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub navigation: bool,
 }
@@ -99,6 +102,8 @@ pub struct Toolchain {
     pub view: String,
     #[serde(default)]
     pub view_version: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub views: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,6 +145,8 @@ pub struct BuiltView {
     pub source: String,
     #[serde(default)]
     pub mode: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub framework: String,
     pub client: AssetSet,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<ServerAssets>,
@@ -308,12 +315,14 @@ mod tests {
                     pattern: "/about".into(),
                     view: "pages/about.svelte".into(),
                     kind: "static".into(),
+                    framework: String::new(),
                     navigation: false,
                 },
                 RouteSpec {
                     pattern: "/".into(),
                     view: "pages/home.svelte".into(),
                     kind: "server".into(),
+                    framework: String::new(),
                     navigation: false,
                 },
             ],
@@ -325,5 +334,34 @@ mod tests {
             r#"{"schema":5,"framework":"svelte","routes":[{"pattern":"/","view":"pages/home.svelte","kind":"server"},{"pattern":"/about","view":"pages/about.svelte","kind":"static"}]}"#
         );
         assert_eq!(hash.len(), 64);
+    }
+
+    #[test]
+    fn mixed_framework_spec_json_layout() {
+        let (spec, _) = make_build_spec(
+            "react",
+            vec![
+                RouteSpec {
+                    pattern: "/about".into(),
+                    view: ".bifrost/views/page-0.ts".into(),
+                    kind: "server".into(),
+                    framework: "svelte".into(),
+                    navigation: true,
+                },
+                RouteSpec {
+                    pattern: "/{$}".into(),
+                    view: ".bifrost/views/page-1.tsx".into(),
+                    kind: "server".into(),
+                    framework: String::new(),
+                    navigation: true,
+                },
+            ],
+        )
+        .unwrap();
+        let json = serde_json::to_string(&spec).unwrap();
+        assert_eq!(
+            json,
+            r#"{"schema":5,"framework":"react","routes":[{"pattern":"/about","view":".bifrost/views/page-0.ts","kind":"server","framework":"svelte","navigation":true},{"pattern":"/{$}","view":".bifrost/views/page-1.tsx","kind":"server","navigation":true}]}"#
+        );
     }
 }

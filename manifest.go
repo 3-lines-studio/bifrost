@@ -84,6 +84,34 @@ func validateManifest(assets fs.FS, spec protocol.Spec, specHash string, manifes
 	if !framework.SupportedVersion(manifest.Toolchain.ViewVersion) {
 		return nil, fmt.Errorf("bifrost: unsupported %s version %q", manifest.Toolchain.View, manifest.Toolchain.ViewVersion)
 	}
+	for name, version := range manifest.Toolchain.Views {
+		extraFW, err := viewlayer.For(name)
+		if err != nil {
+			return nil, err
+		}
+		if version == "" || !extraFW.SupportedVersion(version) {
+			return nil, fmt.Errorf("bifrost: unsupported %s version %q", name, version)
+		}
+		if name == manifest.Toolchain.View && version != manifest.Toolchain.ViewVersion {
+			return nil, fmt.Errorf("bifrost: manifest toolchain %s version mismatch: %q != %q", name, version, manifest.Toolchain.ViewVersion)
+		}
+	}
+	for _, route := range spec.Routes {
+		if route.Framework == "" || route.Framework == framework.Name() {
+			continue
+		}
+		routeFW, err := viewlayer.For(route.Framework)
+		if err != nil {
+			return nil, err
+		}
+		version, ok := manifest.Toolchain.Views[routeFW.Name()]
+		if !ok || version == "" {
+			return nil, fmt.Errorf("bifrost: manifest toolchain is missing %q version", routeFW.Name())
+		}
+		if !routeFW.SupportedVersion(version) {
+			return nil, fmt.Errorf("bifrost: unsupported %s version %q", routeFW.Name(), version)
+		}
+	}
 
 	views := make(map[string]protocol.BuiltView, len(manifest.Views))
 	files := make(map[string]protocol.FileRef)
@@ -148,6 +176,17 @@ func validateManifest(assets fs.FS, spec protocol.Spec, specHash string, manifes
 		}
 		if view.Source != declared.View {
 			return nil, fmt.Errorf("bifrost: manifest route %q view source %q does not match app source %q", route.Pattern, view.Source, declared.View)
+		}
+		declaredFW := declared.Framework
+		if declaredFW == "" {
+			declaredFW = framework.Name()
+		}
+		builtFW := view.Framework
+		if builtFW == "" {
+			builtFW = manifest.Toolchain.View
+		}
+		if builtFW != declaredFW {
+			return nil, fmt.Errorf("bifrost: manifest route %q view framework %q does not match app framework %q", route.Pattern, builtFW, declaredFW)
 		}
 		if err := validateViewForRoute(view, route.Kind); err != nil {
 			return nil, fmt.Errorf("bifrost: manifest route %q: %w", route.Pattern, err)
@@ -274,6 +313,11 @@ func validateBuiltView(view protocol.BuiltView) error {
 	}
 	if view.Mode != "hydrate" && view.Mode != "mount" {
 		return fmt.Errorf("invalid mode %q", view.Mode)
+	}
+	if view.Framework != "" {
+		if _, err := viewlayer.For(view.Framework); err != nil {
+			return err
+		}
 	}
 	if err := validateFileRef(view.Client.Entry); err != nil {
 		return fmt.Errorf("invalid client entry: %w", err)

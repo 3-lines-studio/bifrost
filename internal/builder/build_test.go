@@ -42,7 +42,7 @@ func TestCollectExternalDevelopmentViewsUsesGeneratedEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 	plan := viewPlan{ID: digest("view"), Source: "pages/app.tsx", Mode: "mount", ClientFile: entry}
-	views, files, err := collectExternalDevelopmentViews(root, []viewPlan{plan})
+	views, files, err := collectExternalDevelopmentViews(root, []viewPlan{plan}, view.Default())
 	if err != nil {
 		t.Fatal(err)
 	}

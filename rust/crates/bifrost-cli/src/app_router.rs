@@ -89,6 +89,7 @@ struct AppRoute {
     pattern: String,
     params: Vec<RouteParam>,
     view: String,
+    framework: Framework,
     has_loader: bool,
     has_static: bool,
     mode: String,
@@ -241,15 +242,55 @@ fn has_rust_method(text: &str, method: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn page_framework(name: &str, frameworks: &[Framework]) -> Option<Framework> {
+    frameworks.iter().copied().find(|fw| name == fw.names().page)
+}
+
+fn not_found_framework(name: &str, frameworks: &[Framework]) -> Option<Framework> {
+    frameworks
+        .iter()
+        .copied()
+        .find(|fw| name == fw.names().not_found)
+}
+
+fn route_view_framework(name: &str, frameworks: &[Framework]) -> Option<Framework> {
+    frameworks
+        .iter()
+        .copied()
+        .find(|fw| is_route_view(name, *fw))
+}
+
+fn expected_page_names(frameworks: &[Framework]) -> String {
+    frameworks
+        .iter()
+        .map(|fw| fw.names().page)
+        .collect::<Vec<_>>()
+        .join(" or ")
+}
+
+fn primary_route_framework(routes: &[AppRoute], frameworks: &[Framework]) -> Framework {
+    let default_fw = frameworks.first().copied().unwrap_or(Framework::React);
+    let Some(first) = routes.first().map(|r| r.framework) else {
+        return default_fw;
+    };
+    let all_same = routes.iter().all(|r| r.framework == first);
+    if all_same {
+        return first;
+    }
+    if routes.iter().any(|r| r.framework == default_fw) {
+        return default_fw;
+    }
+    first
+}
+
 pub fn is_rust_app_router(project_root: &Path) -> Option<PathBuf> {
-    let fw = Framework::detect(project_root);
-    let names = fw.names();
+    let frameworks = Framework::detect_all(project_root);
     let app_dir = project_root.join("app");
     if !app_dir.is_dir() {
         return None;
     }
-    if app_dir.join(names.page).is_file()
-        || has_matching_file(&app_dir, |n| n == names.page)
+    if frameworks.iter().any(|fw| app_dir.join(fw.names().page).is_file())
+        || has_matching_file(&app_dir, |n| page_framework(n, &frameworks).is_some())
         || has_matching_file(&app_dir, |n| {
             matches!(n, "route.rs" | "middleware.rs" | "page.rs" | "layout.rs")
         })
@@ -292,19 +333,19 @@ pub fn prepare_rust_app_router(
     render_concurrency: usize,
     render_queue: usize,
 ) -> Result<AppRouter, String> {
-    let fw = Framework::detect(project_root);
-    let names = fw.names();
+    let frameworks = Framework::detect_all(project_root);
 
-    let mut routes = discover_routes(route_root, fw)?;
-    let rust_dirs = discover_rust_dirs(route_root, fw)?;
+    let mut routes = discover_routes(route_root, &frameworks)?;
+    let rust_dirs = discover_rust_dirs(route_root, &frameworks)?;
     if routes.is_empty() && rust_dirs.is_empty() {
         return Err(format!(
             "bifrost: no {} or route.rs found under {}",
-            names.page,
+            expected_page_names(&frameworks),
             route_root.display()
         ));
     }
-    append_not_found_routes(route_root, fw, &mut routes)?;
+    append_not_found_routes(route_root, &frameworks, &mut routes)?;
+    let primary_fw = primary_route_framework(&routes, &frameworks);
 
     let mut page_metas: Vec<RustPageMeta> = vec![RustPageMeta::default(); routes.len()];
     let mut page_files: Vec<Option<PathBuf>> = vec![None; routes.len()];
@@ -372,14 +413,18 @@ pub fn prepare_rust_app_router(
         .filter(|(_, m)| m.has_action)
         .map(|(r, _)| r.pattern.as_str())
         .collect();
-    let page_patterns: HashSet<&str> = routes.iter().map(|r| r.pattern.as_str()).collect();
+    let page_patterns: HashMap<&str, Framework> = routes
+        .iter()
+        .map(|r| (r.pattern.as_str(), r.framework))
+        .collect();
     for dir in &rust_dirs {
-        if page_patterns.contains(dir.pattern.as_str()) {
+        if let Some(&route_fw) = page_patterns.get(dir.pattern.as_str()) {
             for &method in &dir.http_methods {
                 if method == "get" || method == "head" {
                     return Err(format!(
                         "bifrost: {method} in {}/route.rs conflicts with {}",
-                        dir.directory, names.page
+                        dir.directory,
+                        route_fw.names().page
                     ));
                 }
             }
@@ -392,7 +437,7 @@ pub fn prepare_rust_app_router(
         }
     }
 
-    write_views(project_root, route_root, fw, &mut routes)?;
+    write_views(project_root, route_root, &mut routes)?;
     write_app_router_types(project_root, &routes)?;
 
     let generated = project_root.join(".bifrost").join("app");
@@ -440,7 +485,7 @@ pub fn prepare_rust_app_router(
     write_rust_app_router_entry(
         project_root,
         &generated,
-        fw,
+        primary_fw,
         &routes,
         &page_files,
         &page_metas,
@@ -512,15 +557,21 @@ pub fn prepare_rust_app_router(
             } else {
                 ("server", true)
             };
+            let route_fw = if r.framework == primary_fw {
+                String::new()
+            } else {
+                r.framework.name().to_string()
+            };
             RouteSpec {
                 pattern: r.pattern.clone(),
                 view: r.view.clone(),
                 kind: kind.to_string(),
+                framework: route_fw,
                 navigation,
             }
         })
         .collect();
-    let (spec, spec_hash) = make_build_spec(fw.name(), spec_routes)
+    let (spec, spec_hash) = make_build_spec(primary_fw.name(), spec_routes)
         .map_err(|e| format!("bifrost: build route spec: {e}"))?;
     let source_root = fs::canonicalize(project_root)
         .unwrap_or_else(|_| project_root.to_path_buf())
@@ -804,28 +855,29 @@ fn inspect_rust_commands(project_root: &Path) -> Result<RustCommandsMeta, String
     Ok(RustCommandsMeta::default())
 }
 
-fn discover_routes(root: &Path, fw: Framework) -> Result<Vec<AppRoute>, String> {
-    let names = fw.names();
+fn discover_routes(root: &Path, frameworks: &[Framework]) -> Result<Vec<AppRoute>, String> {
     let mut routes = Vec::new();
     let mut patterns: HashMap<String, String> = HashMap::new();
     let mut files = Vec::new();
-    collect_app_files(root, fw, &mut files)?;
+    collect_app_files(root, frameworks, &mut files)?;
 
     for file_path in files {
         let Some(name) = file_path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if name != names.page {
-            if is_route_view(name, fw) && has_head_export(&file_path) {
+        let Some(fw) = page_framework(name, frameworks) else {
+            if let Some(view_fw) = route_view_framework(name, frameworks)
+                && has_head_export(&file_path)
+            {
                 let rel = file_path.strip_prefix(root).unwrap_or(&file_path);
                 return Err(format!(
                     "bifrost: {} exports Head; keep it in {}",
                     path_to_slash(rel),
-                    names.page
+                    view_fw.names().page
                 ));
             }
             continue;
-        }
+        };
         let dir = file_path.parent().unwrap_or(root);
         let rel_dir = dir.strip_prefix(root).unwrap_or(Path::new(""));
         let rel_str = if rel_dir.as_os_str().is_empty() {
@@ -835,18 +887,19 @@ fn discover_routes(root: &Path, fw: Framework) -> Result<Vec<AppRoute>, String> 
         };
         let (pattern, params) =
             route_pattern(&rel_str).map_err(|e| format!("bifrost: route {rel_str}: {e}"))?;
+        let rel_view = path_to_slash(file_path.strip_prefix(root).unwrap_or(&file_path));
         if let Some(prev) = patterns.get(&pattern) {
             return Err(format!(
-                "bifrost: duplicate route {pattern:?} from {prev} and {rel_str}"
+                "bifrost: duplicate route {pattern:?} from {prev} and {rel_view}"
             ));
         }
-        patterns.insert(pattern.clone(), rel_str.clone());
-        let rel_view = file_path.strip_prefix(root).unwrap_or(&file_path);
+        patterns.insert(pattern.clone(), rel_view.clone());
         routes.push(AppRoute {
             directory: rel_str,
             pattern,
             params,
-            view: path_to_slash(rel_view),
+            view: rel_view,
+            framework: fw,
             has_loader: false,
             has_static: false,
             mode: String::new(),
@@ -863,19 +916,24 @@ fn discover_routes(root: &Path, fw: Framework) -> Result<Vec<AppRoute>, String> 
 
 fn append_not_found_routes(
     root: &Path,
-    fw: Framework,
+    frameworks: &[Framework],
     routes: &mut Vec<AppRoute>,
 ) -> Result<(), String> {
-    let names = fw.names();
+    let page_fw_by_dir: HashMap<String, Framework> = routes
+        .iter()
+        .filter(|r| !r.not_found_page)
+        .map(|r| (r.directory.clone(), r.framework))
+        .collect();
     let mut files = Vec::new();
-    collect_app_files(root, fw, &mut files)?;
+    collect_app_files(root, frameworks, &mut files)?;
+    let mut by_dir: BTreeMap<String, Vec<(String, Framework)>> = BTreeMap::new();
     for file_path in files {
         let Some(name) = file_path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if name != names.not_found {
+        let Some(fw) = not_found_framework(name, frameworks) else {
             continue;
-        }
+        };
         let dir = file_path.parent().unwrap_or(root);
         let rel_dir = dir.strip_prefix(root).unwrap_or(Path::new(""));
         let rel_str = if rel_dir.as_os_str().is_empty() {
@@ -883,14 +941,29 @@ fn append_not_found_routes(
         } else {
             path_to_slash(rel_dir)
         };
-        let (base, _) = route_pattern(&rel_str)?;
+        let rel_view = path_to_slash(file_path.strip_prefix(root).unwrap_or(&file_path));
+        by_dir.entry(rel_str).or_default().push((rel_view, fw));
+    }
+    for (dir, candidates) in by_dir {
+        let chosen = if let Some(&preferred) = page_fw_by_dir.get(&dir) {
+            candidates
+                .iter()
+                .find(|(_, fw)| *fw == preferred)
+                .unwrap_or(&candidates[0])
+        } else {
+            frameworks
+                .iter()
+                .find_map(|fw| candidates.iter().find(|(_, cfw)| cfw == fw))
+                .unwrap_or(&candidates[0])
+        };
+        let (base, _) = route_pattern(&dir)?;
         let pattern = format!("{}/{{path...}}", base.trim_end_matches("/{$}"));
-        let rel_view = file_path.strip_prefix(root).unwrap_or(&file_path);
         routes.push(AppRoute {
-            directory: rel_str,
+            directory: dir,
             pattern,
             params: Vec::new(),
-            view: path_to_slash(rel_view),
+            view: chosen.0.clone(),
+            framework: chosen.1,
             has_loader: false,
             has_static: false,
             mode: String::new(),
@@ -905,9 +978,9 @@ fn append_not_found_routes(
     Ok(())
 }
 
-fn discover_rust_dirs(root: &Path, fw: Framework) -> Result<Vec<RustDir>, String> {
+fn discover_rust_dirs(root: &Path, frameworks: &[Framework]) -> Result<Vec<RustDir>, String> {
     let mut files = Vec::new();
-    collect_app_files(root, fw, &mut files)?;
+    collect_app_files(root, frameworks, &mut files)?;
     let mut by_dir: BTreeMap<String, RustDir> = BTreeMap::new();
     for file_path in files {
         let Some(name) = file_path.file_name().and_then(|s| s.to_str()) else {
@@ -951,8 +1024,12 @@ fn discover_rust_dirs(root: &Path, fw: Framework) -> Result<Vec<RustDir>, String
         .collect())
 }
 
-fn collect_app_files(root: &Path, fw: Framework, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    fn walk(dir: &Path, fw: Framework, out: &mut Vec<PathBuf>) -> Result<(), String> {
+fn collect_app_files(
+    root: &Path,
+    frameworks: &[Framework],
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    fn walk(dir: &Path, frameworks: &[Framework], out: &mut Vec<PathBuf>) -> Result<(), String> {
         let mut entries: Vec<_> = fs::read_dir(dir)
             .map_err(|e| format!("bifrost: read dir {}: {e}", dir.display()))?
             .collect::<Result<Vec<_>, _>>()
@@ -969,40 +1046,39 @@ fn collect_app_files(root: &Path, fw: Framework, out: &mut Vec<PathBuf>) -> Resu
                     continue;
                 }
                 if name_str.starts_with('_') {
-                    check_private_dir(&path, fw)?;
+                    check_private_dir(&path, frameworks)?;
                     continue;
                 }
-                walk(&path, fw, out)?;
+                walk(&path, frameworks, out)?;
             } else {
                 out.push(path);
             }
         }
         Ok(())
     }
-    walk(root, fw, out)
+    walk(root, frameworks, out)
 }
 
-fn check_private_dir(dir: &Path, fw: Framework) -> Result<(), String> {
-    let page_name = fw.names().page;
-    fn walk(dir: &Path, page_name: &str) -> Result<Option<PathBuf>, String> {
+fn check_private_dir(dir: &Path, frameworks: &[Framework]) -> Result<(), String> {
+    fn walk(dir: &Path, frameworks: &[Framework]) -> Result<Option<PathBuf>, String> {
         let entries =
             fs::read_dir(dir).map_err(|e| format!("bifrost: read dir {}: {e}", dir.display()))?;
         for entry in entries {
             let entry = entry.map_err(|e| format!("bifrost: read dir {}: {e}", dir.display()))?;
             let path = entry.path();
             if path.is_dir() {
-                if let Some(found) = walk(&path, page_name)? {
+                if let Some(found) = walk(&path, frameworks)? {
                     return Ok(Some(found));
                 }
             } else if let Some(n) = entry.file_name().to_str()
-                && (n == page_name || n == "route.rs")
+                && (page_framework(n, frameworks).is_some() || n == "route.rs")
             {
                 return Ok(Some(path));
             }
         }
         Ok(None)
     }
-    if let Some(offender) = walk(dir, page_name)? {
+    if let Some(offender) = walk(dir, frameworks)? {
         let parent = offender.parent().unwrap_or(dir);
         return Err(format!(
             "bifrost: {}: folders with a leading _ are never routed; rename {} to route it",
@@ -1016,10 +1092,8 @@ fn check_private_dir(dir: &Path, fw: Framework) -> Result<(), String> {
 fn write_views(
     project_root: &Path,
     route_root: &Path,
-    fw: Framework,
     routes: &mut [AppRoute],
 ) -> Result<(), String> {
-    let names = fw.names();
     let views_dir = project_root.join(".bifrost").join("views");
     if views_dir.exists() {
         fs::remove_dir_all(&views_dir)
@@ -1027,10 +1101,12 @@ fn write_views(
     }
     fs::create_dir_all(&views_dir)
         .map_err(|e| format!("bifrost: create {}: {e}", views_dir.display()))?;
-    let mut needs_metadata = false;
+    let mut metadata_frameworks: BTreeMap<&'static str, Framework> = BTreeMap::new();
     let route_root_slash = path_to_slash(route_root);
 
     for (index, route) in routes.iter_mut().enumerate() {
+        let fw = route.framework;
+        let names = fw.names();
         let wrappers = inherited_wrappers(route_root, &route.directory, fw);
         let layouts: Vec<PathBuf> = wrappers
             .iter()
@@ -1095,7 +1171,7 @@ fn write_views(
             });
         }
         if !metadata.is_empty() {
-            needs_metadata = true;
+            metadata_frameworks.insert(fw.name(), fw);
         }
         for (wi, wrapper) in wrappers.iter().enumerate() {
             let name = if wrapper.template {
@@ -1156,9 +1232,12 @@ fn write_views(
         }
     }
 
-    if needs_metadata {
-        fs::write(views_dir.join(names.metadata), fw.metadata_module())
-            .map_err(|e| format!("bifrost: write metadata module: {e}"))?;
+    for (_, meta_fw) in metadata_frameworks {
+        fs::write(
+            views_dir.join(meta_fw.names().metadata),
+            meta_fw.metadata_module(),
+        )
+        .map_err(|e| format!("bifrost: write metadata module: {e}"))?;
     }
     Ok(())
 }
@@ -1374,6 +1453,11 @@ fn write_rust_app_router_entry(
     }
 
     for (i, route) in routes.iter().enumerate() {
+        let fw_opt = if route.framework != fw {
+            format!(".with_framework({})", js_quote(route.framework.name()))
+        } else {
+            String::new()
+        };
         if route.not_found_page {
             out.push_str(&format!(
                 "    builder = builder.server_raw({}, {}, std::sync::Arc::new(|req: bifrost::axum::extract::Request| {{\n",
@@ -1383,12 +1467,12 @@ fn write_rust_app_router_entry(
             out.push_str("        Box::pin(async move {\n");
             out.push_str("            bifrost::app_router::not_found_page(req.uri().path())\n");
             out.push_str("        })\n");
-            out.push_str("    })).with_navigation();\n");
+            out.push_str(&format!("    }})).with_navigation(){fw_opt};\n"));
             continue;
         }
         if route.mode == "client" {
             out.push_str(&format!(
-                "    builder = builder.client({}, {});\n",
+                "    builder = builder.client({}, {}){fw_opt};\n",
                 js_quote(&route.pattern),
                 js_quote(&route.view)
             ));
@@ -1397,14 +1481,14 @@ fn write_rust_app_router_entry(
         if route.has_static || route.mode == "static" {
             if route.has_static {
                 out.push_str(&format!(
-                    "    builder = builder.static_pages({}, {}, || async {{\n        bifrost::app_router::enrich_static_pages(__bifrost_page_{i}::static_pages().await?)\n    }});\n",
+                    "    builder = builder.static_pages({}, {}, || async {{\n        bifrost::app_router::enrich_static_pages(__bifrost_page_{i}::static_pages().await?)\n    }}){fw_opt};\n",
                     js_quote(&route.pattern),
                     js_quote(&route.view)
                 ));
             } else {
                 let exact = exact_static_path(&route.pattern);
                 out.push_str(&format!(
-                    "    builder = builder.static_pages({}, {}, || async {{\n        bifrost::app_router::enrich_static_pages(vec![bifrost::StaticPage::new({})])\n    }});\n",
+                    "    builder = builder.static_pages({}, {}, || async {{\n        bifrost::app_router::enrich_static_pages(vec![bifrost::StaticPage::new({})])\n    }}){fw_opt};\n",
                     js_quote(&route.pattern),
                     js_quote(&route.view),
                     js_quote(exact)
@@ -1537,7 +1621,7 @@ fn write_rust_app_router_entry(
             ));
         }
         out.push_str("        })\n");
-        out.push_str("    })).with_navigation();\n");
+        out.push_str(&format!("    }})).with_navigation(){fw_opt};\n"));
         if !page_metas[i].cache.is_empty() {
             out.push_str(&format!(
                 "    builder = builder.with_cache({});\n",
@@ -1988,15 +2072,13 @@ pub fn rust_tree_stamp(root: &Path) -> Result<String, String> {
     Ok(format!("{latest}:{count}"))
 }
 
-pub fn app_router_view_stamp(route_root: &Path, fw: Framework) -> Result<String, String> {
+pub fn app_router_view_stamp(route_root: &Path, frameworks: &[Framework]) -> Result<String, String> {
     let abs = fs::canonicalize(route_root).unwrap_or_else(|_| route_root.to_path_buf());
-    let names = fw.names();
     let mut hasher = Sha256::new();
     fn walk(
         dir: &Path,
         root: &Path,
-        fw: Framework,
-        page_name: &str,
+        frameworks: &[Framework],
         hasher: &mut Sha256,
     ) -> Result<(), String> {
         let mut entries: Vec<_> = fs::read_dir(dir)
@@ -2017,10 +2099,12 @@ pub fn app_router_view_stamp(route_root: &Path, fw: Framework) -> Result<String,
                 if name_str.starts_with('_') {
                     continue;
                 }
-                walk(&path, root, fw, page_name, hasher)?;
+                walk(&path, root, frameworks, hasher)?;
                 continue;
             }
-            if name_str != page_name && !is_route_view(name_str, fw) {
+            if page_framework(name_str, frameworks).is_none()
+                && route_view_framework(name_str, frameworks).is_none()
+            {
                 continue;
             }
             let rel = path.strip_prefix(root).unwrap_or(&path);
@@ -2043,6 +2127,6 @@ pub fn app_router_view_stamp(route_root: &Path, fw: Framework) -> Result<String,
         }
         Ok(())
     }
-    walk(&abs, &abs, fw, names.page, &mut hasher)?;
+    walk(&abs, &abs, frameworks, &mut hasher)?;
     Ok(hex::encode(hasher.finalize()))
 }

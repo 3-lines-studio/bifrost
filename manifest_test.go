@@ -304,3 +304,72 @@ func TestManifestRejectsFrameworkMismatchAndUnsupportedVersion(t *testing.T) {
 		t.Fatal("expected an error for an unsupported view framework version")
 	}
 }
+
+func TestManifestValidatesMixedFrameworkApp(t *testing.T) {
+	files := fstest.MapFS{}
+	reactClient := addFixtureFile(files, "dist/react.js", "console.log('react')")
+	reactServer := addFixtureFile(files, "ssr/react.js", "export async function render() {}")
+	svelteClient := addFixtureFile(files, "dist/svelte.js", "console.log('svelte')")
+	svelteServer := addFixtureFile(files, "ssr/svelte.js", "export async function render() {}")
+	runtimeRef := addFixtureFile(files, "runtime/bifrost-renderer", "runtime")
+
+	app, err := newApp(Config{
+		SourceRoot: t.TempDir(),
+		Framework:  "react",
+		Routes: []Route{
+			Server("/{$}", "pages/home.tsx", nil),
+			Server("/about", "pages/about.svelte", nil).WithFramework("svelte"),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeManifest := func() protocol.Manifest {
+		return protocol.Manifest{
+			Schema:   protocol.Schema,
+			SpecHash: app.specHash,
+			BuildID:  digestString("mixed-build"),
+			Toolchain: protocol.Toolchain{
+				Bifrost:     "0.1.0",
+				Bun:         "1.3.0",
+				Vite:        "8.0.0",
+				View:        "react",
+				ViewVersion: "19.2.4",
+				Views:       map[string]string{"react": "19.2.4", "svelte": "5.58.0"},
+			},
+			Runtime: &runtimeRef,
+			Views: []protocol.BuiltView{
+				{ID: digestString("v-react"), Source: "pages/home.tsx", Mode: "hydrate", Client: protocol.AssetSet{Entry: reactClient}, Server: &protocol.ServerAssets{Entry: reactServer}},
+				{ID: digestString("v-svelte"), Source: "pages/about.svelte", Mode: "hydrate", Framework: "svelte", Client: protocol.AssetSet{Entry: svelteClient}, Server: &protocol.ServerAssets{Entry: svelteServer}},
+			},
+			Routes: []protocol.BuiltRoute{
+				{Pattern: "/{$}", Kind: "server", ViewID: digestString("v-react")},
+				{Pattern: "/about", Kind: "server", ViewID: digestString("v-svelte")},
+			},
+			ClientFiles: []protocol.FileRef{reactClient, svelteClient},
+		}
+	}
+
+	if _, err := validateManifest(files, app.spec, app.specHash, makeManifest()); err != nil {
+		t.Fatalf("valid mixed manifest failed: %v", err)
+	}
+
+	missingViews := makeManifest()
+	missingViews.Toolchain.Views = nil
+	if _, err := validateManifest(files, app.spec, app.specHash, missingViews); err == nil {
+		t.Fatal("expected error when mixed manifest omits svelte toolchain version")
+	}
+
+	badVersion := makeManifest()
+	badVersion.Toolchain.Views["svelte"] = "4.2.0"
+	if _, err := validateManifest(files, app.spec, app.specHash, badVersion); err == nil {
+		t.Fatal("expected error for unsupported svelte version in Toolchain.Views")
+	}
+
+	wrongViewFW := makeManifest()
+	wrongViewFW.Views[1].Framework = ""
+	if _, err := validateManifest(files, app.spec, app.specHash, wrongViewFW); err == nil {
+		t.Fatal("expected error when svelte route view framework mismatches")
+	}
+}

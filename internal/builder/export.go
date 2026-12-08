@@ -99,7 +99,14 @@ func ExportStatic(buildDir, exportDir string) error {
 			if !ok {
 				return fmt.Errorf("bifrost: export route %q references missing view %q", route.Pattern, route.ViewID)
 			}
-			shell, err := dochtml.NewShellWithBase(v.Client, fw, manifest.AssetBase)
+			viewFW := fw
+			if v.Framework != "" {
+				viewFW, err = view.For(v.Framework)
+				if err != nil {
+					return err
+				}
+			}
+			shell, err := dochtml.NewShellWithBase(v.Client, viewFW, manifest.AssetBase)
 			if err != nil {
 				return err
 			}

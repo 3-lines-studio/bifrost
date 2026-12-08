@@ -162,6 +162,7 @@ struct PendingRoute {
     pattern: String,
     view: String,
     kind: RouteKind,
+    framework: Option<String>,
     generator: Option<BoxGenerator>,
     props_ts: Option<String>,
 }
@@ -332,6 +333,7 @@ impl Builder {
                 cache_fn: None,
                 navigation: false,
             },
+            framework: None,
             generator: None,
             props_ts: None,
         });
@@ -362,6 +364,7 @@ impl Builder {
                 cache_fn: None,
                 navigation: false,
             },
+            framework: None,
             generator: None,
             props_ts: Some(T::inline()),
         });
@@ -385,6 +388,7 @@ impl Builder {
                 cache_fn: None,
                 navigation: false,
             },
+            framework: None,
             generator: None,
             props_ts: None,
         });
@@ -402,6 +406,7 @@ impl Builder {
                 cache_fn: None,
                 navigation: false,
             },
+            framework: None,
             generator: None,
             props_ts: None,
         });
@@ -414,6 +419,7 @@ impl Builder {
             pattern: pattern.into(),
             view: view.into(),
             kind: RouteKind::Static,
+            framework: None,
             generator: None,
             props_ts: None,
         });
@@ -436,6 +442,7 @@ impl Builder {
             pattern: pattern.into(),
             view: view.into(),
             kind: RouteKind::Static,
+            framework: None,
             generator: Some(boxed),
             props_ts: None,
         });
@@ -448,6 +455,7 @@ impl Builder {
             pattern: pattern.into(),
             view: view.into(),
             kind: RouteKind::Client,
+            framework: None,
             generator: None,
             props_ts: None,
         });
@@ -463,6 +471,15 @@ impl Builder {
             } = last.kind
         {
             *navigation = true;
+        }
+        self
+    }
+
+    /// Overrides the view framework (`"svelte"`, `"react"`, or `"solid"`) on the most
+    /// recently added route when mixing frameworks in one application.
+    pub fn with_framework(mut self, framework: impl Into<String>) -> Self {
+        if let Some(last) = self.routes.last_mut() {
+            last.framework = Some(framework.into());
         }
         self
     }
@@ -517,9 +534,12 @@ impl Builder {
         };
         let source_root_str = source_root.to_string_lossy().into_owned();
 
+        let default_fw = normalize_framework(&self.framework)?;
         let mut seen = HashSet::with_capacity(self.routes.len());
         let mut spec_routes = Vec::with_capacity(self.routes.len());
         let mut props_ts = HashMap::new();
+        let mut has_react = false;
+        let mut has_solid = false;
 
         for r in &self.routes {
             if !r.pattern.starts_with('/') {
@@ -534,6 +554,25 @@ impl Builder {
                     r.pattern
                 )));
             }
+            let route_fw = match r.framework.as_deref() {
+                Some(raw) if !raw.is_empty() => normalize_framework(raw)?,
+                _ => default_fw,
+            };
+            match route_fw {
+                "react" => has_react = true,
+                "solid" => has_solid = true,
+                _ => {}
+            }
+            if has_react && has_solid {
+                return Err(Error::new(
+                    "cannot mix \"react\" and \"solid\" routes in the same app",
+                ));
+            }
+            let spec_framework = if route_fw == default_fw {
+                String::new()
+            } else {
+                route_fw.to_string()
+            };
             let (kind, navigation) = match r.kind {
                 RouteKind::Server { navigation, .. } => ("server", navigation),
                 RouteKind::Static => ("static", false),
@@ -546,11 +585,12 @@ impl Builder {
                 pattern: r.pattern.clone(),
                 view: r.view.clone(),
                 kind: kind.to_string(),
+                framework: spec_framework,
                 navigation,
             });
         }
 
-        let (spec, spec_hash) = make_build_spec(&self.framework, spec_routes)?;
+        let (spec, spec_hash) = make_build_spec(default_fw, spec_routes)?;
 
         if let Some(active) = phase::active_phase() {
             match active.as_str() {
@@ -605,6 +645,7 @@ impl Builder {
                 pattern: r.pattern,
                 view: r.view,
                 kind: r.kind,
+                framework: r.framework,
             })
             .collect();
 
@@ -673,6 +714,15 @@ where
             })
         })
     })
+}
+
+fn normalize_framework(raw: &str) -> Result<&'static str, Error> {
+    match raw {
+        "" | "svelte" => Ok("svelte"),
+        "react" => Ok("react"),
+        "solid" => Ok("solid"),
+        other => Err(Error::new(format!("unsupported view framework {other:?}"))),
+    }
 }
 
 fn exact_pattern_path(pattern: &str) -> String {

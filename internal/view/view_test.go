@@ -219,3 +219,37 @@ func TestServerEntriesAvoidStaticOptionalHeadAccess(t *testing.T) {
 		}
 	}
 }
+
+func TestDetectAll(t *testing.T) {
+	cases := []struct {
+		name string
+		pkg  string
+		want []string
+	}{
+		{name: "empty defaults to react", pkg: "", want: []string{"react"}},
+		{name: "react only", pkg: `{"dependencies":{"react":"19.2.4"}}`, want: []string{"react"}},
+		{name: "solid only", pkg: `{"dependencies":{"solid-js":"1.9.0"}}`, want: []string{"solid"}},
+		{name: "svelte only", pkg: `{"dependencies":{"svelte":"5.58.0"}}`, want: []string{"svelte"}},
+		{name: "react and svelte", pkg: `{"dependencies":{"react":"19.2.4","svelte":"5.58.0"}}`, want: []string{"react", "svelte"}},
+		{name: "solid and svelte", pkg: `{"dependencies":{"solid-js":"1.9.0","svelte":"5.58.0"}}`, want: []string{"solid", "svelte"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.pkg != "" {
+				if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(tc.pkg), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := DetectAll(dir)
+			if len(got) != len(tc.want) {
+				t.Fatalf("DetectAll = %v, want %v", got, tc.want)
+			}
+			for i, fw := range got {
+				if fw.Name() != tc.want[i] {
+					t.Fatalf("DetectAll[%d] = %q, want %q", i, fw.Name(), tc.want[i])
+				}
+			}
+		})
+	}
+}

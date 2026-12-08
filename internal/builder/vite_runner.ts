@@ -52,9 +52,16 @@ function bifrostRoutes(routes: RouteSpec[]): Plugin {
   const resolved = "\0" + id;
   return {
     name: "bifrost:routes",
-    resolveId(source) {
+    resolveId(source, importer) {
       if (source === "virtual:bifrost/navigation") {
-        for (const extension of [".ts", ".tsx", ".svelte"]) {
+        const cleanImporter = importer ? importer.split("?")[0].replace(/\\/g, "/") : "";
+        const isSvelteImporter =
+          cleanImporter.endsWith(".svelte") ||
+          cleanImporter.endsWith(".svelte.ts") ||
+          cleanImporter.endsWith(".svelte.js") ||
+          /\/\.bifrost\/views\/page-\d+(?:-pending|-nav)?\.ts$/.test(cleanImporter);
+        const extensions = isSvelteImporter ? [".svelte", ".ts", ".tsx"] : [".ts", ".tsx", ".svelte"];
+        for (const extension of extensions) {
           const file = path.join(import.meta.dirname, "navigation-api" + extension);
           if (existsSync(file)) return file;
         }
@@ -116,7 +123,8 @@ async function defaultFrameworkPlugins(root: string): Promise<any[]> {
     const mod = await import("@sveltejs/vite-plugin-svelte");
     const hasSvelteCfg = existsSync(path.join(root, "svelte.config.js")) || existsSync(path.join(root, "svelte.config.mjs"));
     plugins.push(mod.svelte(hasSvelteCfg ? undefined : { compilerOptions: { experimental: { async: true } } }));
-  } else if (deps["@vitejs/plugin-react"]) {
+  }
+  if (deps["@vitejs/plugin-react"]) {
     const mod = await import("@vitejs/plugin-react");
     plugins.push(mod.default());
   } else if (deps["@solidjs/vite-plugin"]) {

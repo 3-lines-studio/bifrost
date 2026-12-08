@@ -220,3 +220,48 @@ func TestMustNewPanicsOnInvalidConfig(t *testing.T) {
 	}()
 	MustNew(Config{Routes: []Route{Client("bad", "pages/app.tsx")}})
 }
+
+func TestRouteWithFrameworkMixesReactAndSvelte(t *testing.T) {
+	app, err := newApp(Config{
+		SourceRoot: t.TempDir(),
+		Framework:  "react",
+		Routes: []Route{
+			Server("/{$}", "pages/home.tsx", nil).WithFramework("react"),
+			Server("/about", "pages/about.svelte", nil).WithFramework("svelte"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("mixed react+svelte failed: %v", err)
+	}
+	byPattern := make(map[string]string, len(app.spec.Routes))
+	for _, r := range app.spec.Routes {
+		byPattern[r.Pattern] = r.Framework
+	}
+	if byPattern["/{$}"] != "" {
+		t.Fatalf("matching route framework was not normalized to empty: %q", byPattern["/{$}"])
+	}
+	if byPattern["/about"] != "svelte" {
+		t.Fatalf("svelte route framework = %q, want svelte", byPattern["/about"])
+	}
+
+	if _, err := newApp(Config{
+		SourceRoot: t.TempDir(),
+		Framework:  "react",
+		Routes: []Route{
+			Server("/{$}", "pages/home.tsx", nil),
+			Server("/solid", "pages/solid.tsx", nil).WithFramework("solid"),
+		},
+	}); err == nil || !strings.Contains(err.Error(), `cannot mix "react" and "solid"`) {
+		t.Fatalf("expected react+solid conflict error, got %v", err)
+	}
+
+	if _, err := newApp(Config{
+		SourceRoot: t.TempDir(),
+		Framework:  "react",
+		Routes: []Route{
+			Server("/bad", "pages/bad.tsx", nil).WithFramework("svelte"),
+		},
+	}); err == nil || !strings.Contains(err.Error(), "must use .svelte") {
+		t.Fatalf("expected svelte extension error, got %v", err)
+	}
+}

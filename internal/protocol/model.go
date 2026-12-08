@@ -14,6 +14,7 @@ type RouteSpec struct {
 	Pattern    string `json:"pattern"`
 	View       string `json:"view"`
 	Kind       string `json:"kind"`
+	Framework  string `json:"framework,omitempty"`
 	Navigation bool   `json:"navigation,omitempty"`
 }
 
@@ -79,19 +80,21 @@ type PublicAsset struct {
 }
 
 type Toolchain struct {
-	Bifrost     string `json:"bifrost"`
-	Bun         string `json:"bun"`
-	Vite        string `json:"vite"`
-	View        string `json:"view"`
-	ViewVersion string `json:"viewVersion"`
+	Bifrost     string            `json:"bifrost"`
+	Bun         string            `json:"bun"`
+	Vite        string            `json:"vite"`
+	View        string            `json:"view"`
+	ViewVersion string            `json:"viewVersion"`
+	Views       map[string]string `json:"views,omitempty"`
 }
 
 type BuiltView struct {
-	ID     string        `json:"id"`
-	Source string        `json:"source"`
-	Mode   string        `json:"mode"`
-	Client AssetSet      `json:"client"`
-	Server *ServerAssets `json:"server,omitempty"`
+	ID        string        `json:"id"`
+	Source    string        `json:"source"`
+	Mode      string        `json:"mode"`
+	Framework string        `json:"framework,omitempty"`
+	Client    AssetSet      `json:"client"`
+	Server    *ServerAssets `json:"server,omitempty"`
 }
 
 type ServerAssets struct {
