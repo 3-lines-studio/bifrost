@@ -19,6 +19,11 @@ pub fn write_navigation(
     routes: &[ClientRoute],
     fw: Framework,
 ) -> Result<(), String> {
+    let entries_dir = output.join("entries");
+    for (name, content) in fw.navigation_files() {
+        fs::write(entries_dir.join(name), content)
+            .map_err(|e| format!("bifrost: write navigation file {name}: {e}"))?;
+    }
     let mut modules = String::new();
     for plan in plans {
         if !plan.navigation {
@@ -34,11 +39,6 @@ pub fn write_navigation(
     }
     if modules.is_empty() {
         return Ok(());
-    }
-    let entries_dir = output.join("entries");
-    for (name, content) in fw.navigation_files() {
-        fs::write(entries_dir.join(name), content)
-            .map_err(|e| format!("bifrost: write navigation file {name}: {e}"))?;
     }
     let mut table = String::new();
     for route in routes {
@@ -510,3 +510,35 @@ export function start(page) {
   });
 }
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_navigation_emits_api_files_even_without_navigation_routes() {
+        let dir = std::env::temp_dir().join(format!(
+            "bifrost-nav-test-{}",
+            std::process::id()
+        ));
+        let entries = dir.join("entries");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&entries).unwrap();
+
+        let plan = ViewPlan {
+            id: "v0".to_string(),
+            source: "page.svelte".to_string(),
+            mode: "client".to_string(),
+            client_file: std::path::PathBuf::new(),
+            server_file: None,
+            navigation: false,
+        };
+        write_navigation(&dir, &dir, &[plan], &[], Framework::Svelte).unwrap();
+
+        assert!(entries.join("navigation-api.svelte").exists());
+        assert!(entries.join("navigation-shell.svelte").exists());
+        assert!(!entries.join("navigation.tsx").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -20,6 +20,11 @@ type clientRoute struct {
 }
 
 func writeNavigation(sourceRoot, output string, plans []viewPlan, routes []clientRoute, fw view.Framework) error {
+	for name, content := range fw.NavigationFiles() {
+		if err := os.WriteFile(filepath.Join(output, "entries", name), []byte(content), 0o644); err != nil {
+			return err
+		}
+	}
 	var modules strings.Builder
 	for _, plan := range plans {
 		if !plan.Navigation {
@@ -33,11 +38,6 @@ func writeNavigation(sourceRoot, output string, plans []viewPlan, routes []clien
 	}
 	if modules.Len() == 0 {
 		return nil
-	}
-	for name, content := range fw.NavigationFiles() {
-		if err := os.WriteFile(filepath.Join(output, "entries", name), []byte(content), 0o644); err != nil {
-			return err
-		}
 	}
 	var table strings.Builder
 	for _, route := range routes {

@@ -117,3 +117,25 @@ func TestNavigationEntriesShareRouterAndLazyViews(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteNavigationEmitsAPIFilesWithoutNavigationRoutes(t *testing.T) {
+	root := t.TempDir()
+	output := t.TempDir()
+	if err := os.Mkdir(filepath.Join(output, "entries"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fw, err := view.For("svelte")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plans := []viewPlan{{ID: "v0", Source: "page.svelte", Mode: "client", Navigation: false}}
+	if err := writeNavigation(root, output, plans, nil, fw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(output, "entries", "navigation-api.svelte")); err != nil {
+		t.Fatalf("expected navigation-api.svelte: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(output, "entries", "navigation.tsx")); !os.IsNotExist(err) {
+		t.Fatalf("expected no navigation.tsx when no routes enable navigation, got err=%v", err)
+	}
+}
