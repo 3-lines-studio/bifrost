@@ -254,7 +254,7 @@ pub fn build_oci(opts: OciOptions) -> Result<(), String> {
         .insert("8080/tcp".to_string(), serde_json::json!({}));
     img_cfg.config.env = with_env(
         &img_cfg.config.env,
-        &["BIFROST_ADDR=:8080", "XDG_CACHE_HOME=/tmp"],
+        &["BIFROST_ADDR=0.0.0.0:8080", "XDG_CACHE_HOME=/tmp"],
     );
     if !opts.env.is_empty() {
         let refs: Vec<&str> = opts.env.iter().map(|s| s.as_str()).collect();

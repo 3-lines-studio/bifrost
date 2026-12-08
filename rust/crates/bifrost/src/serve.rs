@@ -18,28 +18,51 @@ use tokio::sync::Notify;
 use tower::Service;
 
 /// Resolves listen address from `--addr <addr>` CLI flag, `BIFROST_ADDR` env,
-/// or default `127.0.0.1:8080`.
+/// or default `127.0.0.1:8080`. Go-style `:port` shorthand is normalized to
+/// `0.0.0.0:port` so `tokio::net::TcpListener::bind` accepts it.
 pub fn resolve_listen_addr() -> String {
-    let mut args = std::env::args().skip(1);
+    let env_addr = std::env::var("BIFROST_ADDR").ok();
+    resolve_listen_addr_from(std::env::args().skip(1), env_addr.as_deref())
+}
+
+fn resolve_listen_addr_from<I, S>(args: I, env_addr: Option<&str>) -> String
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
+        let arg = arg.as_ref();
         if arg == "--addr" || arg == "-addr" {
             if let Some(val) = args.next()
-                && !val.is_empty()
+                && !val.as_ref().trim().is_empty()
             {
-                return val;
+                return normalize_listen_addr(val.as_ref());
             }
         } else if let Some(val) = arg
             .strip_prefix("--addr=")
             .or_else(|| arg.strip_prefix("-addr="))
-            && !val.is_empty()
+            && !val.trim().is_empty()
         {
-            return val.to_string();
+            return normalize_listen_addr(val);
         }
     }
-    std::env::var("BIFROST_ADDR")
-        .ok()
+    env_addr
+        .map(str::trim)
         .filter(|v| !v.is_empty())
+        .map(normalize_listen_addr)
         .unwrap_or_else(|| "127.0.0.1:8080".to_string())
+}
+
+fn normalize_listen_addr(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(port) = trimmed.strip_prefix(':')
+        && !port.is_empty()
+        && !port.contains(':')
+    {
+        return format!("0.0.0.0:{port}");
+    }
+    trimmed.to_string()
 }
 
 /// Parses Go-style duration strings (`500ms`, `30s`, `5m`, `1h`) for `BIFROST_IDLE_TIMEOUT`.
@@ -256,5 +279,35 @@ mod tests {
         assert_eq!(parse_duration("0s"), None);
         assert_eq!(parse_duration("-5s"), None);
         assert_eq!(parse_duration("invalid"), None);
+    }
+
+    #[test]
+    fn normalizes_go_shorthand_listen_addr() {
+        assert_eq!(normalize_listen_addr(":8080"), "0.0.0.0:8080");
+        assert_eq!(normalize_listen_addr(" :3000 "), "0.0.0.0:3000");
+        assert_eq!(normalize_listen_addr("0.0.0.0:8080"), "0.0.0.0:8080");
+        assert_eq!(normalize_listen_addr("127.0.0.1:9000"), "127.0.0.1:9000");
+        assert_eq!(normalize_listen_addr("[::]:8080"), "[::]:8080");
+        assert_eq!(normalize_listen_addr("::1"), "::1");
+        assert_eq!(normalize_listen_addr(":"), ":");
+    }
+
+    #[test]
+    fn resolves_listen_addr_from_flags_env_or_default() {
+        let empty: [&str; 0] = [];
+        assert_eq!(resolve_listen_addr_from(empty, None), "127.0.0.1:8080");
+        assert_eq!(resolve_listen_addr_from(empty, Some("")), "127.0.0.1:8080");
+        assert_eq!(
+            resolve_listen_addr_from(empty, Some(":8080")),
+            "0.0.0.0:8080"
+        );
+        assert_eq!(
+            resolve_listen_addr_from(["--addr", ":4000"], Some("127.0.0.1:8080")),
+            "0.0.0.0:4000"
+        );
+        assert_eq!(
+            resolve_listen_addr_from(["-addr=:5000"], Some(":8080")),
+            "0.0.0.0:5000"
+        );
     }
 }
