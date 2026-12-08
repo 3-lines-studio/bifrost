@@ -434,12 +434,14 @@ fn resolve_output(crate_dir: &Path, output: Option<&Path>) -> PathBuf {
     }
 }
 
+type PlannedViews = (Vec<ViewPlan>, HashMap<String, String>, Vec<ClientRoute>);
+
 fn plan_views(
     describe: &DescribeResult,
     output: &Path,
     route_params: &HashMap<String, Vec<String>>,
     fw: Framework,
-) -> Result<(Vec<ViewPlan>, HashMap<String, String>, Vec<ClientRoute>), String> {
+) -> Result<PlannedViews, String> {
     let mut by_key: BTreeMap<String, ViewPlan> = BTreeMap::new();
     let mut route_views = HashMap::with_capacity(describe.spec.routes.len());
     let mut navigation_views = HashMap::with_capacity(describe.spec.routes.len());

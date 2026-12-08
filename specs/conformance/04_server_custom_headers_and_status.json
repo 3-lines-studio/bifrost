@@ -1,0 +1,39 @@
+{
+  "name": "server_custom_headers_and_status",
+  "description": "Loader custom status code and headers propagate to HTTP response",
+  "setup": {
+    "kind": "server",
+    "pattern": "/",
+    "renderer": "buffered",
+    "head": "<title>Custom</title>",
+    "body": "<main>created</main>",
+    "loader": {
+      "props": {
+        "created": true
+      },
+      "status": 201,
+      "headers": {
+        "X-Bifrost-Spec": "custom-ok"
+      }
+    }
+  },
+  "steps": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/"
+      },
+      "expect": {
+        "status": 201,
+        "headers_exact": {
+          "x-bifrost-spec": "custom-ok"
+        },
+        "body_contains": [
+          "<main>created</main>"
+        ],
+        "loader_calls": 1,
+        "render_calls": 1
+      }
+    }
+  ]
+}

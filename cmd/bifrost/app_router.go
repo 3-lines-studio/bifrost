@@ -780,7 +780,7 @@ var generateMetadataExportPattern = regexp.MustCompile(`(?m)^\s*export\s+(?:asyn
 
 func hasHeadExport(filePath string) bool {
 	data, err := os.ReadFile(filePath)
-	return err == nil && headExportPattern.Match(data)
+	return err == nil && headExportPattern.MatchString(stripRustComments(string(data)))
 }
 
 func isRouteView(name string) bool {
@@ -790,12 +790,12 @@ func isRouteView(name string) bool {
 
 func hasMetadataExport(filePath string) bool {
 	data, err := os.ReadFile(filePath)
-	return err == nil && metadataExportPattern.Match(data)
+	return err == nil && metadataExportPattern.MatchString(stripRustComments(string(data)))
 }
 
 func hasGenerateMetadataExport(filePath string) bool {
 	data, err := os.ReadFile(filePath)
-	return err == nil && generateMetadataExportPattern.Match(data)
+	return err == nil && generateMetadataExportPattern.MatchString(stripRustComments(string(data)))
 }
 
 func metadataSources(views []string) ([]metadataSource, error) {

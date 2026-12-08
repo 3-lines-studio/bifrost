@@ -1,4 +1,4 @@
-.PHONY: check test race vet gate demo bench fuzz throughput integration dev-integration reproducible rust-test rust-clippy rust-integration
+.PHONY: check test race vet gate demo bench fuzz throughput integration dev-integration reproducible rust-test rust-clippy rust-integration conformance cli-parity perf-rust
 
 check: test race vet gate demo
 
@@ -58,3 +58,13 @@ rust-clippy:
 
 rust-integration:
 	bash ./scripts/rust-integration.sh
+
+conformance:
+	go test -v -run TestConformanceSpecs .
+	cd rust && cargo test --test conformance -- --nocapture
+
+cli-parity:
+	go test -v ./cmd/bifrost -run TestCLIParityGoVsRustAndCommentStripping
+
+perf-rust:
+	cd rust && BIFROST_BENCH=1 cargo test --release --test perf_baseline -- --nocapture --test-threads=1

@@ -43,6 +43,8 @@ type Config struct {
 	RenderConcurrency int
 	// RenderQueue bounds requests waiting for renderer capacity. Zero uses 64.
 	RenderQueue int
+	// MaxRouteConcurrency sets a default per-route SSR concurrency cap (0 = unlimited).
+	MaxRouteConcurrency int
 
 	Limits Limits
 	Logger *slog.Logger
@@ -51,15 +53,16 @@ type Config struct {
 // App is an immutable, validated application model. Runtime services are added
 // to this type after model compilation succeeds.
 type App struct {
-	sourceRoot string
-	routes     []Route
-	hooks      registeredHooks
-	spec       protocol.Spec
-	specHash   string
-	runtime    *runtimeState
-	appPlugins []string
-	limits     Limits
-	logger     *slog.Logger
+	sourceRoot          string
+	routes              []Route
+	hooks               registeredHooks
+	spec                protocol.Spec
+	specHash            string
+	runtime             *runtimeState
+	appPlugins          []string
+	limits              Limits
+	logger              *slog.Logger
+	maxRouteConcurrency int
 }
 
 // New validates declarations, runs plugin registration, and starts the
@@ -146,14 +149,15 @@ func newApp(config Config) (*App, error) {
 	}
 	slices.Sort(pluginNames)
 	app := &App{
-		sourceRoot: absRoot,
-		routes:     slices.Clone(normalizedRoutes),
-		hooks:      cloneHooks(state.hooks),
-		spec:       spec,
-		specHash:   specHash,
-		appPlugins: pluginNames,
-		limits:     limits,
-		logger:     logger,
+		sourceRoot:          absRoot,
+		routes:              slices.Clone(normalizedRoutes),
+		hooks:               cloneHooks(state.hooks),
+		spec:                spec,
+		specHash:            specHash,
+		appPlugins:          pluginNames,
+		limits:              limits,
+		logger:              logger,
+		maxRouteConcurrency: config.MaxRouteConcurrency,
 	}
 	if err := app.handleBuildPhase(); err != nil {
 		return nil, err

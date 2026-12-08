@@ -1,0 +1,48 @@
+{
+  "name": "swr_vary_star_not_cached",
+  "description": "Loader responses returning Vary: * must never be stored in shared SWR cache",
+  "setup": {
+    "kind": "server",
+    "pattern": "/",
+    "renderer": "buffered",
+    "cache_control": "public, s-maxage=60",
+    "head": "<title>Star</title>",
+    "body": "<main>vary-star</main>",
+    "loader": {
+      "props": {
+        "ok": true
+      },
+      "headers": {
+        "Vary": "*"
+      }
+    }
+  },
+  "steps": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/"
+      },
+      "expect": {
+        "status": 200,
+        "headers_contains": {
+          "vary": "*"
+        },
+        "loader_calls": 1
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/"
+      },
+      "expect": {
+        "status": 200,
+        "headers_contains": {
+          "vary": "*"
+        },
+        "loader_calls": 2
+      }
+    }
+  ]
+}

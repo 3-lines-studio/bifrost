@@ -77,5 +77,5 @@ func (h *serverPageHandler) newSink(w http.ResponseWriter, request *http.Request
 			limits:  h.limits,
 		}, true
 	}
-	return &httpRenderSink{writer: w, shell: h.shell, props: props, document: document, status: status, headers: headers, limits: h.limits, cacheControl: h.cacheControl}, false
+	return &httpRenderSink{writer: w, shell: h.shell, props: props, document: document, status: status, headers: headers, suppressBody: request.Method == http.MethodHead, limits: h.limits, cacheControl: h.cacheControl}, false
 }

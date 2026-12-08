@@ -207,10 +207,16 @@ pub fn clone_request_head(req: &axum::extract::Request) -> axum::extract::Reques
         .expect("valid cloned request head")
 }
 
+type JsonFieldSpan = (std::ops::Range<usize>, std::ops::Range<usize>);
+
 /// Accumulates props, headers, status, and HTML document metadata across
-/// nested `layout.rs` loaders (outermost -> innermost) and `page.rs`.
+/// nested `layout.rs` loaders (outermost -> innermost) and `page.rs` without
+/// building an intermediate `serde_json::Value` DOM tree.
 pub struct PageAccumulator {
-    props: serde_json::Map<String, serde_json::Value>,
+    buf: Vec<u8>,
+    /// `(key_range_in_buf, full_field_range_in_buf)` preserving insertion order
+    /// with last-writer-wins deduplication.
+    fields: Vec<JsonFieldSpan>,
     document: Document,
     status: StatusCode,
     headers: HeaderMap,
@@ -225,7 +231,8 @@ impl Default for PageAccumulator {
 impl PageAccumulator {
     pub fn new() -> Self {
         Self {
-            props: serde_json::Map::new(),
+            buf: Vec::with_capacity(256),
+            fields: Vec::with_capacity(16),
             document: Document::default(),
             status: StatusCode::OK,
             headers: HeaderMap::new(),
@@ -237,19 +244,32 @@ impl PageAccumulator {
         result: Result<P, LoaderError>,
     ) -> Result<(), LoaderError> {
         let page = result?.into_page_data();
-        let val = serde_json::to_value(&page.props)
+        let start = self.buf.len();
+        serde_json::to_writer(&mut self.buf, &page.props)
             .map_err(|e| LoaderError::internal(format!("encode page props: {e}")))?;
-        match val {
-            serde_json::Value::Object(map) => {
-                for (k, v) in map {
-                    self.props.insert(k, v);
+        let slice = &self.buf[start..];
+        if slice == b"null" {
+            self.buf.truncate(start);
+        } else if slice.len() >= 2 && slice[0] == b'{' && slice[slice.len() - 1] == b'}' {
+            let parsed = scan_top_level_json_fields(&self.buf, start + 1, self.buf.len() - 1)
+                .map_err(|e| LoaderError::internal(format!("parse page props: {e}")))?;
+            for (k_range, f_range) in parsed {
+                let new_key = &self.buf[k_range.clone()];
+                if let Some(existing) = self
+                    .fields
+                    .iter_mut()
+                    .find(|(ek, _)| &self.buf[ek.clone()] == new_key)
+                {
+                    *existing = (k_range, f_range);
+                } else {
+                    self.fields.push((k_range, f_range));
                 }
             }
-            serde_json::Value::Null => {}
-            _ => {
-                return Err(LoaderError::internal("page props must be a JSON object"));
-            }
+        } else {
+            self.buf.truncate(start);
+            return Err(LoaderError::internal("page props must be a JSON object"));
         }
+
         if !page.document.lang.is_empty() {
             self.document.lang = page.document.lang;
         }
@@ -278,21 +298,162 @@ impl PageAccumulator {
         params: &[(&str, serde_json::Value)],
         error_fallbacks: usize,
     ) -> Result<LoadedPage, LoaderError> {
-        let base = serde_json::to_vec(&serde_json::Value::Object(self.props))
-            .map_err(|e| LoaderError::internal(format!("encode page props: {e}")))?;
-        let props_json = enrich_props_json(&base, params, raw_query, pathname)
+        let fields_bytes: usize = self.fields.iter().map(|(_, f)| f.len() + 1).sum();
+        let extra_est = 64 + pathname.len() + params.len() * 24 + raw_query.map_or(0, str::len);
+        let mut out = Vec::with_capacity(fields_bytes + extra_est + 2);
+        out.push(b'{');
+        for (idx, (_, f_range)) in self.fields.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(&self.buf[f_range.clone()]);
+        }
+        if !self.fields.is_empty() {
+            out.push(b',');
+        }
+        append_router_fields(&mut out, params, raw_query, pathname)
             .map_err(|e| LoaderError::internal(e.to_string()))?;
+        out.push(b'}');
+
         let document = self
             .document
             .normalize()
             .map_err(|e| LoaderError::internal(e.to_string()))?;
         Ok(LoadedPage {
-            props_json,
+            props_json: out,
             document,
             status: self.status,
             headers: self.headers,
             error_fallbacks,
         })
+    }
+}
+
+fn append_router_fields(
+    out: &mut Vec<u8>,
+    params: &[(&str, serde_json::Value)],
+    raw_query: Option<&str>,
+    pathname: &str,
+) -> Result<(), Error> {
+    out.extend_from_slice(br#""params":{"#);
+    for (idx, (k, v)) in params.iter().enumerate() {
+        if idx > 0 {
+            out.push(b',');
+        }
+        write_json_str(out, k);
+        out.push(b':');
+        match v {
+            serde_json::Value::String(s) => write_json_str(out, s),
+            other => serde_json::to_writer(&mut *out, other)?,
+        }
+    }
+    out.extend_from_slice(br#"},"searchParams":"#);
+    match raw_query {
+        Some(q) if !q.is_empty() => serde_json::to_writer(&mut *out, &parse_search_params(Some(q)))?,
+        _ => out.extend_from_slice(b"{}"),
+    }
+    out.extend_from_slice(br#","pathname":"#);
+    write_json_str(out, pathname);
+    Ok(())
+}
+
+/// Scans top-level `"key":value` spans inside a serialized JSON object body
+/// (`buf[start..end]`), avoiding any DOM allocation.
+fn scan_top_level_json_fields(
+    buf: &[u8],
+    mut i: usize,
+    end: usize,
+) -> Result<Vec<JsonFieldSpan>, &'static str> {
+    let mut out = Vec::with_capacity(8);
+    loop {
+        while i < end && buf[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= end {
+            return Ok(out);
+        }
+        if buf[i] != b'"' {
+            return Err("expected JSON object key");
+        }
+        let field_start = i;
+        let key_end = skip_json_string(buf, i, end)?;
+        let key_range = field_start..key_end;
+        i = key_end;
+        while i < end && buf[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= end || buf[i] != b':' {
+            return Err("expected ':' after JSON object key");
+        }
+        i += 1;
+        while i < end && buf[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let val_end = skip_json_value(buf, i, end)?;
+        out.push((key_range, field_start..val_end));
+        i = val_end;
+        while i < end && buf[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= end {
+            return Ok(out);
+        }
+        if buf[i] != b',' {
+            return Err("expected ',' between JSON object fields");
+        }
+        i += 1;
+    }
+}
+
+fn skip_json_string(buf: &[u8], mut i: usize, end: usize) -> Result<usize, &'static str> {
+    debug_assert_eq!(buf[i], b'"');
+    i += 1;
+    while i < end {
+        match buf[i] {
+            b'\\' => i += 2,
+            b'"' => return Ok(i + 1),
+            _ => i += 1,
+        }
+    }
+    Err("unterminated JSON string")
+}
+
+fn skip_json_value(buf: &[u8], mut i: usize, end: usize) -> Result<usize, &'static str> {
+    if i >= end {
+        return Err("missing JSON value");
+    }
+    match buf[i] {
+        b'"' => skip_json_string(buf, i, end),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            while i < end {
+                match buf[i] {
+                    b'"' => i = skip_json_string(buf, i, end)?,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b'}' | b']' => {
+                        depth -= 1;
+                        i += 1;
+                        if depth == 0 {
+                            return Ok(i);
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+            Err("unterminated JSON container")
+        }
+        _ => {
+            while i < end
+                && !matches!(buf[i], b',' | b'}' | b']')
+                && !buf[i].is_ascii_whitespace()
+            {
+                i += 1;
+            }
+            Ok(i)
+        }
     }
 }
 

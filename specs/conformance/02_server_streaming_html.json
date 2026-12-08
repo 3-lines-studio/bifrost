@@ -1,0 +1,37 @@
+{
+  "name": "server_streaming_html",
+  "description": "Server route streams multi-chunk SSR body and embeds props",
+  "setup": {
+    "kind": "server",
+    "pattern": "/",
+    "renderer": "stream",
+    "head": "<title>Stream</title>",
+    "body": "<main>chunk1-chunk2</main>",
+    "loader": {
+      "props": {
+        "stream": true
+      }
+    }
+  },
+  "steps": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/"
+      },
+      "expect": {
+        "status": 200,
+        "headers_contains": {
+          "content-type": "text/html"
+        },
+        "body_contains": [
+          "<title>Stream</title>",
+          "<main>chunk1-chunk2</main>",
+          "\"stream\":true"
+        ],
+        "loader_calls": 1,
+        "render_calls": 1
+      }
+    }
+  ]
+}

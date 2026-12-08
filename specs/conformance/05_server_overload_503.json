@@ -1,0 +1,23 @@
+{
+  "name": "server_overload_503",
+  "description": "Overloaded renderer returns 503 with Retry-After: 1",
+  "setup": {
+    "kind": "server",
+    "pattern": "/",
+    "renderer": "overloaded"
+  },
+  "steps": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/"
+      },
+      "expect": {
+        "status": 503,
+        "headers_exact": {
+          "retry-after": "1"
+        }
+      }
+    }
+  ]
+}

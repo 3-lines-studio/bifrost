@@ -11,6 +11,7 @@
 //! targeted by the App Router code generator and advanced custom embeddings.
 
 pub mod app_router;
+pub mod circuit_breaker;
 pub mod ctx;
 pub mod dochtml;
 pub mod error;
@@ -24,6 +25,7 @@ pub mod serve;
 pub mod typegen;
 
 pub use axum;
+pub use circuit_breaker::{BinomialBreaker, BinomialBreakerConfig, BreakerState};
 pub use ctx::{Ctx, IntoPageData, LoaderResult, prelude};
 pub use dochtml::Document;
 pub use error::{Error, LoaderError};
@@ -34,7 +36,9 @@ pub use hooks::{
 pub use include_dir::{self, Dir};
 pub use phase::building;
 pub use protocol::RuntimeLimits as Limits;
-pub use renderer::{BunIpcRenderer, RenderError, RenderOutput, RenderRequest, Renderer};
+pub use renderer::{
+    BunIpcRenderer, PressureSnapshot, RenderError, RenderOutput, RenderRequest, Renderer,
+};
 pub use runtime::redirect_trailing_slash;
 pub use serde;
 pub use serde_json;
@@ -165,6 +169,7 @@ struct PendingRoute {
     framework: Option<String>,
     generator: Option<BoxGenerator>,
     props_ts: Option<String>,
+    max_concurrency: Option<usize>,
 }
 
 /// Low-level programmatic builder for a [`Bifrost`] application.
@@ -180,6 +185,7 @@ pub struct Builder {
     routes: Vec<PendingRoute>,
     render_concurrency: usize,
     render_queue: usize,
+    max_route_concurrency: usize,
     limits: Limits,
     hooks: Hooks,
     plugins: Vec<Box<dyn AppPlugin>>,
@@ -201,6 +207,7 @@ impl Builder {
             routes: Vec::new(),
             render_concurrency: 2,
             render_queue: 64,
+            max_route_concurrency: 0,
             limits: Limits::default(),
             hooks: Hooks::default(),
             plugins: Vec::new(),
@@ -236,6 +243,13 @@ impl Builder {
     /// Maximum queued SSR requests waiting on worker capacity (defaults to 64).
     pub fn render_queue(mut self, queue: usize) -> Self {
         self.render_queue = queue;
+        self
+    }
+
+    /// Default per-route concurrency cap (0 = unlimited). Prevents a single slow
+    /// SSR route from starving fast routes under load.
+    pub fn max_route_concurrency(mut self, limit: usize) -> Self {
+        self.max_route_concurrency = limit;
         self
     }
 
@@ -336,6 +350,7 @@ impl Builder {
             framework: None,
             generator: None,
             props_ts: None,
+            max_concurrency: None,
         });
         self
     }
@@ -367,6 +382,7 @@ impl Builder {
             framework: None,
             generator: None,
             props_ts: Some(T::inline()),
+            max_concurrency: None,
         });
         self
     }
@@ -391,6 +407,7 @@ impl Builder {
             framework: None,
             generator: None,
             props_ts: None,
+            max_concurrency: None,
         });
         self
     }
@@ -409,6 +426,7 @@ impl Builder {
             framework: None,
             generator: None,
             props_ts: None,
+            max_concurrency: None,
         });
         self
     }
@@ -422,6 +440,7 @@ impl Builder {
             framework: None,
             generator: None,
             props_ts: None,
+            max_concurrency: None,
         });
         self
     }
@@ -445,6 +464,7 @@ impl Builder {
             framework: None,
             generator: Some(boxed),
             props_ts: None,
+            max_concurrency: None,
         });
         self
     }
@@ -458,6 +478,7 @@ impl Builder {
             framework: None,
             generator: None,
             props_ts: None,
+            max_concurrency: None,
         });
         self
     }
@@ -511,6 +532,15 @@ impl Builder {
             } = last.kind
         {
             *cache_fn = Some(boxed);
+        }
+        self
+    }
+
+    /// Sets a per-route SSR concurrency cap on the most recently added route
+    /// (overrides [`Builder::max_route_concurrency`]).
+    pub fn with_max_concurrency(mut self, limit: usize) -> Self {
+        if let Some(last) = self.routes.last_mut() {
+            last.max_concurrency = Some(limit);
         }
         self
     }
@@ -638,6 +668,7 @@ impl Builder {
             .assets
             .ok_or_else(|| Error::new("Builder::assets is required outside build phases"))?;
 
+        let default_route_cap = (self.max_route_concurrency > 0).then_some(self.max_route_concurrency);
         let decls = self
             .routes
             .into_iter()
@@ -646,6 +677,7 @@ impl Builder {
                 view: r.view,
                 kind: r.kind,
                 framework: r.framework,
+                max_concurrency: r.max_concurrency.or(default_route_cap),
             })
             .collect();
 
@@ -756,6 +788,16 @@ impl Bifrost {
             )
             .router
             .clone()
+    }
+
+    /// Returns a point-in-time autoscaling pressure snapshot from the SSR renderer
+    /// (Little's Law offered load per slot).
+    pub fn pressure(&self) -> PressureSnapshot {
+        self.runtime
+            .as_ref()
+            .and_then(|rt| rt.renderer.as_ref())
+            .map(|r| r.pressure())
+            .unwrap_or_default()
     }
 
     /// Wraps a composed `axum::Router` so `<server-route>.md` requests are

@@ -9,6 +9,37 @@ use axum::http::{Extensions, HeaderMap, Method, Uri};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+
+/// Request-scoped tracker inserted into `req.extensions()` on public cacheable
+/// routes so `Ctx::header(...)` reads automatically inform `Vary` and SWR cache keys.
+#[derive(Clone, Debug)]
+pub(crate) struct HeaderReadTracker(Arc<Mutex<Vec<String>>>);
+
+impl HeaderReadTracker {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(Mutex::new(Vec::new())))
+    }
+
+    pub(crate) fn record(&self, name: &str) {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return;
+        }
+        if let Ok(mut list) = self.0.lock()
+            && !list.iter().any(|existing| existing == &lower)
+        {
+            list.push(lower);
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .map(|list| list.clone())
+            .unwrap_or_default()
+    }
+}
 
 /// Ergonomic result alias for App Router loaders (`Result<T, LoaderError>`).
 pub type LoaderResult<T> = Result<T, LoaderError>;
@@ -97,7 +128,13 @@ impl Ctx {
     }
 
     /// Returns a request header value as `&str` if present and valid UTF-8.
+    ///
+    /// On public cacheable routes, reading a header via `ctx.header(...)` automatically
+    /// records it for `Vary` and in-memory SWR cache key isolation.
     pub fn header(&self, name: &str) -> Option<&str> {
+        if let Some(tracker) = self.extensions.get::<HeaderReadTracker>() {
+            tracker.record(name);
+        }
         self.headers.get(name).and_then(|v| v.to_str().ok())
     }
 }

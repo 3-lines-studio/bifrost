@@ -254,6 +254,14 @@ func encodeRenderRequestWithOptions(entry string, props json.RawMessage, options
 	return body, nil
 }
 
+// PID returns the OS process ID of a self-managed renderer worker, or 0 for attached sockets.
+func (p *Process) PID() int {
+	if p == nil || p.child == nil || p.cmd == nil || p.cmd.Process == nil {
+		return 0
+	}
+	return p.cmd.Process.Pid
+}
+
 // Render sends the request and streams frames into sink. A transport failure
 // drops the connection, so the next render dials again.
 func (p *Process) Render(ctx context.Context, entry string, props json.RawMessage, sink Sink) error {
@@ -298,7 +306,9 @@ func (p *Process) RenderWithOptions(ctx context.Context, entry string, props jso
 		}
 		size := int(binary.BigEndian.Uint32(header[1:]))
 		if size > maxWireFrameBytes {
-			return &UnavailableError{Err: fmt.Errorf("renderer frame exceeds %d bytes", maxWireFrameBytes)}
+			// Isolate per-request protocol violation: drop only this stream without
+			// treating the whole Bun worker process as unavailable.
+			return &RemoteError{Message: fmt.Sprintf("renderer frame exceeds %d bytes", maxWireFrameBytes)}
 		}
 		if cap(conn.payload) < size {
 			conn.payload = make([]byte, size)
@@ -374,7 +384,7 @@ func (p *Process) Close(ctx context.Context) error {
 	}
 	p.Recover()
 	p.stop(ctx)
-	if p.cmd != nil && p.cmd.Process != nil {
+	if p.child != nil && p.cmd != nil && p.cmd.Process != nil {
 		_ = os.Remove(p.socket)
 	}
 	return nil

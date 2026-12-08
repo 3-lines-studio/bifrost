@@ -162,6 +162,7 @@ func (s *markdownRenderSink) finish() error {
 	s.started = true
 	s.writer.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	s.writer.Header().Set("Cache-Control", "no-store")
+	s.writer.Header().Add("Vary", "Accept")
 	s.writer.WriteHeader(http.StatusOK)
 	_, err = io.WriteString(s.writer, markdown)
 	return err

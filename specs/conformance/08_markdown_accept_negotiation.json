@@ -1,0 +1,38 @@
+{
+  "name": "markdown_accept_negotiation",
+  "description": "Accept: text/markdown converts rendered HTML to markdown with Vary: Accept",
+  "setup": {
+    "kind": "server",
+    "pattern": "/docs",
+    "renderer": "buffered",
+    "head": "<title>Docs</title>",
+    "body": "<main><h1>Hello Docs</h1><p>Welcome</p></main>",
+    "loader": {
+      "props": {
+        "section": "docs"
+      }
+    }
+  },
+  "steps": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/docs",
+        "headers": {
+          "Accept": "text/markdown"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "headers_contains": {
+          "content-type": "text/markdown",
+          "vary": "Accept"
+        },
+        "body_contains": [
+          "# Hello Docs",
+          "Welcome"
+        ]
+      }
+    }
+  ]
+}

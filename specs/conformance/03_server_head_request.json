@@ -1,0 +1,32 @@
+{
+  "name": "server_head_request",
+  "description": "HEAD request on server route returns 200 with empty body",
+  "setup": {
+    "kind": "server",
+    "pattern": "/",
+    "renderer": "buffered",
+    "head": "<title>HeadTest</title>",
+    "body": "<main>should not appear</main>",
+    "loader": {
+      "props": {
+        "k": "v"
+      }
+    }
+  },
+  "steps": [
+    {
+      "request": {
+        "method": "HEAD",
+        "path": "/"
+      },
+      "expect": {
+        "status": 200,
+        "headers_contains": {
+          "content-type": "text/html"
+        },
+        "body_empty": true,
+        "loader_calls": 1
+      }
+    }
+  ]
+}

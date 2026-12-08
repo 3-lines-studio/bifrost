@@ -1,0 +1,42 @@
+{
+  "name": "asset_etag_and_304",
+  "description": "Hashed client assets return immutable Cache-Control, ETag, Vary: Accept-Encoding, and 304 on match",
+  "setup": {
+    "kind": "server",
+    "pattern": "/",
+    "renderer": "buffered",
+    "asset_path": "dist/app.js",
+    "asset_body": "console.log('bifrost');"
+  },
+  "steps": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/_bifrost/dist/app.js"
+      },
+      "expect": {
+        "status": 200,
+        "headers_contains": {
+          "cache-control": "immutable",
+          "vary": "Accept-Encoding"
+        },
+        "body_contains": [
+          "console.log('bifrost');"
+        ]
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/_bifrost/dist/app.js",
+        "headers": {
+          "If-None-Match": "*"
+        }
+      },
+      "expect": {
+        "status": 304,
+        "body_empty": true
+      }
+    }
+  ]
+}

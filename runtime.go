@@ -16,6 +16,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -165,6 +166,20 @@ func compileRuntime(app *App, assets fs.FS, manifest *compiledManifest, render r
 				logger:       app.logger,
 				cacheControl: declaration.cacheControl,
 			}
+			if devDir == "" {
+				if ttl, swr, ok := parsePublicCachePolicy(declaration.cacheControl); ok {
+					page.pageCache = newPageCache()
+					page.cacheTTL = ttl
+					page.cacheSWR = swr
+				}
+			}
+			routeCap := declaration.maxConcurrency
+			if routeCap <= 0 {
+				routeCap = app.maxRouteConcurrency
+			}
+			if routeCap > 0 {
+				page.routeGate = make(chan struct{}, routeCap)
+			}
 			if declaration.navigation {
 				page.navigationView = view.ID
 				page.navigationBuild = manifest.manifest.BuildID
@@ -231,11 +246,53 @@ type serverPageHandler struct {
 	limits          Limits
 	logger          *slog.Logger
 	cacheControl    string
+	pageCache       *pageCache
+	cacheTTL        time.Duration
+	cacheSWR        time.Duration
+	routeGate       chan struct{}
 }
 
 func (h *serverPageHandler) ServeHTTP(w http.ResponseWriter, request *http.Request) {
+	isNavigation := h.navigationView != "" && request.Header.Get("Accept") == navigationMediaType && request.Method == http.MethodGet
+	isMarkdown := markdownRequested(request.Context())
+	isHead := request.Method == http.MethodHead
+
+	var cacheKey string
+	if h.pageCache != nil && !isNavigation && (request.Method == http.MethodGet || isHead) && request.Header.Get("Authorization") == "" && request.Header.Get("Cookie") == "" {
+		pq := request.URL.RequestURI()
+		if pq == "" {
+			pq = "/"
+		}
+		if isMarkdown {
+			cacheKey = "md:" + pq
+		} else {
+			cacheKey = "html:" + pq
+		}
+		if cached, isStale := h.pageCache.get(cacheKey, request.Header, time.Now()); cached != nil {
+			if isStale && h.pageCache.tryBeginRefresh(cacheKey) {
+				bgReq := request.Clone(context.Background())
+				bgKey := cacheKey
+				go func() {
+					defer h.pageCache.endRefresh(bgKey)
+					bgW := newMemoryResponseWriter()
+					h.serveUncached(bgW, bgReq, bgKey)
+				}()
+			}
+			cached.writeTo(w, isHead, acceptsGzip(request.Header.Get("Accept-Encoding")))
+			return
+		}
+	}
+
+	h.serveUncached(w, request, cacheKey)
+}
+
+func (h *serverPageHandler) serveUncached(w http.ResponseWriter, request *http.Request, cacheKey string) {
 	if h.navigationView != "" {
 		w.Header().Add("Vary", "Accept")
+	}
+	var tracker *headerReadTracker
+	if cacheKey != "" {
+		request, tracker = withHeaderReadTracker(request)
 	}
 	props := any(nil)
 	if h.load != nil {
@@ -294,7 +351,106 @@ func (h *serverPageHandler) ServeHTTP(w http.ResponseWriter, request *http.Reque
 		return
 	}
 
+	var cacheVary []string
+	shouldCache := false
+	if cacheKey != "" && status == http.StatusOK {
+		if headers == nil {
+			headers = make(http.Header)
+		} else {
+			headers = headers.Clone()
+		}
+		cacheVary, shouldCache = resolveCacheVaryHeaders(headers, tracker.snapshot())
+	}
+
+	if h.routeGate != nil {
+		select {
+		case h.routeGate <- struct{}{}:
+			defer func() { <-h.routeGate }()
+		default:
+			if len(h.hooks.queueHooks) > 0 {
+				event := QueueEvent{Pattern: h.pattern, Wait: 0, Err: ErrRendererBusy}
+				for _, hook := range h.hooks.queueHooks {
+					hook(request.Context(), event)
+				}
+			}
+			w.Header().Set("Retry-After", renderRetryAfter)
+			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+			return
+		}
+	}
+
+	if shouldCache {
+		h.renderPropsCached(w, request, propsJSON, document, status, errorFallbacks, headers, cacheKey, cacheVary)
+		return
+	}
+
 	h.renderProps(w, request, propsJSON, document, status, errorFallbacks, headers)
+}
+
+func (h *serverPageHandler) renderPropsCached(w http.ResponseWriter, request *http.Request, propsJSON json.RawMessage, document Document, status, errorFallbacks int, headers http.Header, cacheKey string, cacheVary []string) {
+	capture := newMemoryResponseWriter()
+	renderReq := request
+	if request.Method == http.MethodHead {
+		renderReq = request.Clone(request.Context())
+		renderReq.Method = http.MethodGet
+	}
+	var sink pageRenderSink
+	isMarkdown := markdownRequested(renderReq.Context())
+	if isMarkdown {
+		sink = &markdownRenderSink{writer: capture, limits: h.limits}
+	} else {
+		sink, _ = h.newSink(capture, renderReq, propsJSON, document, status, headers)
+	}
+	var started time.Time
+	if len(h.hooks.renderHooks) > 0 {
+		started = time.Now()
+	}
+	err := h.render.Render(request.Context(), renderRequest{Pattern: h.pattern, Entry: h.entry, Props: propsJSON}, sink)
+	if err == nil {
+		err = sink.finish()
+	}
+	if len(h.hooks.renderHooks) > 0 {
+		event := RenderEvent{Pattern: h.pattern, Duration: time.Since(started), Err: err}
+		for _, hook := range h.hooks.renderHooks {
+			hook(request.Context(), event)
+		}
+	}
+	if err != nil {
+		if errorFallbacks > 0 && h.renderError(w, request, document, propsJSON, err, errorFallbacks) {
+			return
+		}
+		h.serveError(w, request, err)
+		return
+	}
+	identity := slices.Clone(capture.body.Bytes())
+	contentType := "text/html; charset=utf-8"
+	if isMarkdown {
+		contentType = "text/markdown; charset=utf-8"
+	}
+	if capture.status == http.StatusOK && len(identity) <= pageCacheMaxBytes {
+		now := time.Now()
+		var gz []byte
+		if !isMarkdown {
+			gz = gzipBytesIfSmaller(identity)
+		}
+		entry := &cachedPage{
+			contentType:  contentType,
+			cacheControl: h.cacheControl,
+			extraHeaders: headers.Clone(),
+			identity:     identity,
+			gzip:         gz,
+			freshUntil:   now.Add(h.cacheTTL),
+			staleUntil:   now.Add(h.cacheTTL + h.cacheSWR),
+		}
+		h.pageCache.insert(cacheKey, cacheVary, request.Header, entry)
+		entry.writeTo(w, request.Method == http.MethodHead, acceptsGzip(request.Header.Get("Accept-Encoding")))
+		return
+	}
+	applyResponseHeaders(w.Header(), capture.header)
+	w.WriteHeader(capture.status)
+	if request.Method != http.MethodHead {
+		_, _ = w.Write(identity)
+	}
 }
 
 func (h *serverPageHandler) renderProps(w http.ResponseWriter, request *http.Request, propsJSON json.RawMessage, document Document, status, errorFallbacks int, headers http.Header) {
@@ -425,6 +581,7 @@ type httpRenderSink struct {
 	headers      http.Header
 	started      bool
 	finished     bool
+	suppressBody bool
 	limits       Limits
 	cacheControl string
 }
@@ -455,6 +612,9 @@ func (s *httpRenderSink) Head(head []byte) error {
 	s.writer.Header().Set("Content-Type", "text/html; charset=utf-8")
 	s.writer.WriteHeader(s.status)
 	s.started = true
+	if s.suppressBody {
+		return nil
+	}
 	if err := s.shell.WritePreamble(s.writer, head, protocolDocument(s.document)); err != nil {
 		return err
 	}
@@ -474,6 +634,9 @@ func (s *httpRenderSink) Body(body []byte) error {
 	if s.finished {
 		return errors.New("bifrost: renderer emitted body after completion")
 	}
+	if s.suppressBody {
+		return nil
+	}
 	_, err := s.writer.Write(body)
 	return err
 }
@@ -488,6 +651,9 @@ func (s *httpRenderSink) finish() error {
 		return errors.New("bifrost: renderer completed more than once")
 	}
 	s.finished = true
+	if s.suppressBody {
+		return nil
+	}
 	return s.shell.WriteSuffixWithNonce(s.writer, s.props, s.document.Nonce)
 }
 

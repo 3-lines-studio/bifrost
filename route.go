@@ -70,14 +70,15 @@ func (k routeKind) String() string {
 // mains and advanced programmatic apps. Standard applications should define
 // routes with files under app/ instead of constructing Route values directly.
 type Route struct {
-	pattern      string
-	view         string
-	kind         routeKind
-	framework    string
-	load         Loader
-	generate     Generator
-	navigation   bool
-	cacheControl string
+	pattern        string
+	view           string
+	kind           routeKind
+	framework      string
+	load           Loader
+	generate       Generator
+	navigation     bool
+	cacheControl   string
+	maxConcurrency int
 }
 
 // Server declares a page rendered on each request for the low-level
@@ -135,5 +136,15 @@ func (r Route) WithFramework(framework string) Route {
 // prerendered.
 func (r Route) WithCache(cacheControl string) Route {
 	r.cacheControl = cacheControl
+	return r
+}
+
+// WithMaxConcurrency caps simultaneous in-flight SSR renders for this route
+// (0 = use Config.MaxRouteConcurrency / unlimited). Excess requests immediately
+// shed load with 503 Retry-After: 1 so one slow route cannot starve fast routes.
+func (r Route) WithMaxConcurrency(limit int) Route {
+	if limit > 0 {
+		r.maxConcurrency = limit
+	}
 	return r
 }

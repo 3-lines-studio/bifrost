@@ -1,0 +1,77 @@
+{
+  "name": "swr_ctx_header_auto_vary",
+  "description": "Public SWR cache automatically varies on headers read via Ctx::header() and emits Vary",
+  "setup": {
+    "kind": "server",
+    "pattern": "/",
+    "renderer": "buffered",
+    "cache_control": "public, s-maxage=60, stale-while-revalidate=30",
+    "head": "<title>I18n</title>",
+    "body": "<main>localized</main>",
+    "loader": {
+      "props": {
+        "page": "home"
+      },
+      "echo_header": "Accept-Language"
+    }
+  },
+  "steps": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/",
+        "headers": {
+          "Accept-Language": "en-US"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "headers_contains": {
+          "vary": "accept-language"
+        },
+        "body_contains": [
+          "\"header\":\"en-US\""
+        ],
+        "loader_calls": 1
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/",
+        "headers": {
+          "Accept-Language": "es-AR"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "headers_contains": {
+          "vary": "accept-language"
+        },
+        "body_contains": [
+          "\"header\":\"es-AR\""
+        ],
+        "loader_calls": 2
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/",
+        "headers": {
+          "Accept-Language": "en-US"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "headers_contains": {
+          "vary": "accept-language"
+        },
+        "body_contains": [
+          "\"header\":\"en-US\""
+        ],
+        "loader_calls": 2
+      }
+    }
+  ]
+}

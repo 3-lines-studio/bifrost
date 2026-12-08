@@ -1,0 +1,38 @@
+{
+  "name": "server_buffered_html",
+  "description": "Server route renders buffered SSR HTML with default private Cache-Control",
+  "setup": {
+    "kind": "server",
+    "pattern": "/",
+    "renderer": "buffered",
+    "head": "<title>Home</title>",
+    "body": "<main>hello bifrost</main>",
+    "loader": {
+      "props": {
+        "hello": "world"
+      }
+    }
+  },
+  "steps": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/"
+      },
+      "expect": {
+        "status": 200,
+        "headers_contains": {
+          "content-type": "text/html",
+          "cache-control": "no-store"
+        },
+        "body_contains": [
+          "<title>Home</title>",
+          "<main>hello bifrost</main>",
+          "\"hello\":\"world\""
+        ],
+        "loader_calls": 1,
+        "render_calls": 1
+      }
+    }
+  ]
+}

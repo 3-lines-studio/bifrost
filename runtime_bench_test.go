@@ -146,3 +146,27 @@ func BenchmarkMarshalProps(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkSWRCacheHit(b *testing.B) {
+	shell, _ := dochtml.NewShell(protocol.AssetSet{Entry: protocol.FileRef{Path: "dist/app.js"}}, view.Default())
+	ttl, swr, _ := parsePublicCachePolicy("public, s-maxage=60, stale-while-revalidate=30")
+	handler := &serverPageHandler{
+		pattern:      "/",
+		shell:        shell,
+		entry:        "ssr/app.js",
+		render:       benchmarkRenderer{},
+		limits:       Limits{MaxPropsBytes: defaultMaxPropsBytes, MaxHeadBytes: defaultMaxHeadBytes, MaxFrameBytes: defaultMaxFrameBytes},
+		cacheControl: "public, s-maxage=60, stale-while-revalidate=30",
+		pageCache:    newPageCache(),
+		cacheTTL:     ttl,
+		cacheSWR:     swr,
+	}
+	request, _ := http.NewRequest(http.MethodGet, "/", nil)
+	writer := newBenchmarkWriter()
+	handler.ServeHTTP(writer, request) // warm cache
+	b.ReportAllocs()
+	for b.Loop() {
+		writer.reset()
+		handler.ServeHTTP(writer, request)
+	}
+}

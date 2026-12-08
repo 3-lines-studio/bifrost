@@ -1,0 +1,48 @@
+{
+  "name": "swr_set_cookie_not_cached",
+  "description": "Loader responses carrying Set-Cookie must never be stored in shared SWR cache",
+  "setup": {
+    "kind": "server",
+    "pattern": "/",
+    "renderer": "buffered",
+    "cache_control": "public, s-maxage=60",
+    "head": "<title>Auth</title>",
+    "body": "<main>set-cookie</main>",
+    "loader": {
+      "props": {
+        "ok": true
+      },
+      "headers": {
+        "Set-Cookie": "sid=fresh; HttpOnly"
+      }
+    }
+  },
+  "steps": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/"
+      },
+      "expect": {
+        "status": 200,
+        "headers_contains": {
+          "set-cookie": "sid=fresh"
+        },
+        "loader_calls": 1
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/"
+      },
+      "expect": {
+        "status": 200,
+        "headers_contains": {
+          "set-cookie": "sid=fresh"
+        },
+        "loader_calls": 2
+      }
+    }
+  ]
+}

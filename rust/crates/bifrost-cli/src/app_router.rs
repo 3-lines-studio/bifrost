@@ -645,9 +645,103 @@ pub fn prepare_rust_app_router(
     })
 }
 
+/// Strips `//` line comments and `/* ... */` block comments (including Rust nested
+/// block comments) while preserving newlines and string literals (`"..."`, `'...'`,
+/// `` `...` ``, and Rust `r#"..."#`), so regex-based route inspection is never fooled
+/// by commented-out declarations.
+fn strip_code_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    while i < len {
+        // Line comment: // ... \n
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment: /* ... */ (supports nesting for Rust)
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+        // Rust raw string literal: r"..." or r#"..."#
+        if bytes[i] == b'r'
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+        {
+            let mut j = i + 1;
+            while j < len && bytes[j] == b'#' {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'"' {
+                let hashes = j - (i + 1);
+                let start = i;
+                i = j + 1;
+                while i < len {
+                    if bytes[i] == b'"' {
+                        let mut h = 0;
+                        while h < hashes && i + 1 + h < len && bytes[i + 1 + h] == b'#' {
+                            h += 1;
+                        }
+                        if h == hashes {
+                            i += 1 + hashes;
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                out.push_str(&src[start..i]);
+                continue;
+            }
+        }
+        // Standard string or template literal ("..." or `...`)
+        if bytes[i] == b'"' || bytes[i] == b'`' {
+            let quote = bytes[i];
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else if bytes[i] == quote {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn inspect_rust_page(file_path: &Path) -> Result<RustPageMeta, String> {
-    let text = fs::read_to_string(file_path)
+    let raw = fs::read_to_string(file_path)
         .map_err(|e| format!("bifrost: read {}: {e}", file_path.display()))?;
+    let text = strip_code_comments(&raw);
     let has_loader = re_rust_pub_load().is_match(&text);
     let mut meta = RustPageMeta {
         has_loader,
@@ -813,8 +907,9 @@ fn inspect_rust_server(route_root: &Path) -> Result<RustServerMeta, String> {
     if !file.is_file() {
         return Ok(RustServerMeta::default());
     }
-    let text =
+    let raw =
         fs::read_to_string(&file).map_err(|e| format!("bifrost: read {}: {e}", file.display()))?;
+    let text = strip_code_comments(&raw);
     let has_state = re_rust_pub_state().is_match(&text);
     Ok(RustServerMeta {
         file: Some(file),
@@ -837,8 +932,9 @@ fn inspect_rust_commands(project_root: &Path) -> Result<RustCommandsMeta, String
         if !file.is_file() {
             continue;
         }
-        let text = fs::read_to_string(&file)
+        let raw = fs::read_to_string(&file)
             .map_err(|e| format!("bifrost: read {}: {e}", file.display()))?;
+        let text = strip_code_comments(&raw);
         if re_rust_pub_async_run().is_match(&text) {
             return Ok(RustCommandsMeta {
                 file: Some(file),
@@ -998,8 +1094,9 @@ fn discover_rust_dirs(root: &Path, frameworks: &[Framework]) -> Result<Vec<RustD
         };
         let (pattern, _) =
             route_pattern(&rel_str).map_err(|e| format!("bifrost: route {rel_str}: {e}"))?;
-        let text = fs::read_to_string(&file_path)
+        let raw = fs::read_to_string(&file_path)
             .map_err(|e| format!("bifrost: read {}: {e}", file_path.display()))?;
+        let text = strip_code_comments(&raw);
         let rec = by_dir.entry(rel_str.clone()).or_insert_with(|| RustDir {
             directory: rel_str,
             pattern,
@@ -1547,7 +1644,76 @@ fn write_rust_app_router_entry(
         }
         let layout_ids = &route_layouts[i];
         let page_await = if page_metas[i].loader_is_async { ".await" } else { "" };
-        if !layout_ids.is_empty() {
+        let total_loaders = layout_ids.len() + usize::from(route.has_loader);
+        if !layout_ids.is_empty() && total_loaders >= 2 {
+            // Run independent ancestor `layout.rs` loaders and `page.rs` concurrently
+            // via `tokio::join!`, then merge in deterministic outermost -> innermost -> page order.
+            let mut fut_names: Vec<String> = Vec::with_capacity(total_loaders);
+            let mut res_names: Vec<String> = Vec::with_capacity(total_loaders);
+            for (pos, &lid) in layout_ids.iter().enumerate() {
+                let lay_await = if layout_files[lid].is_async { ".await" } else { "" };
+                let fut_var = format!("__bifrost_lay_fut_{pos}");
+                let res_var = format!("__bifrost_lay_res_{pos}");
+                if layout_files[lid].uses_ctx {
+                    out.push_str(&format!(
+                        "            let __bifrost_lay_ctx_{pos} = bifrost::Ctx::from_request(&req, extracted_params.clone());\n"
+                    ));
+                    out.push_str(&format!(
+                        "            let {fut_var} = async move {{ __bifrost_layout_{lid}::load(__bifrost_lay_ctx_{pos}){lay_await} }};\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "            let __bifrost_lay_req_{pos} = bifrost::app_router::clone_request_head(&req);\n"
+                    ));
+                    out.push_str(&format!(
+                        "            let {fut_var} = async move {{ __bifrost_layout_{lid}::load(__bifrost_lay_req_{pos}){lay_await} }};\n"
+                    ));
+                }
+                fut_names.push(fut_var);
+                res_names.push(res_var);
+            }
+            if route.has_loader {
+                let fut_var = "__bifrost_page_fut".to_string();
+                let res_var = "__bifrost_page_res".to_string();
+                if page_metas[i].loader_uses_ctx {
+                    out.push_str(
+                        "            let __bifrost_page_ctx = bifrost::Ctx::from_request(&req, extracted_params);\n",
+                    );
+                    out.push_str(&format!(
+                        "            let {fut_var} = async move {{ __bifrost_page_{i}::load(__bifrost_page_ctx){page_await} }};\n"
+                    ));
+                } else {
+                    out.push_str("            let _ = &extracted_params;\n");
+                    out.push_str(&format!(
+                        "            let {fut_var} = async move {{ __bifrost_page_{i}::load(req){page_await} }};\n"
+                    ));
+                }
+                fut_names.push(fut_var);
+                res_names.push(res_var);
+            } else {
+                out.push_str("            let _ = (&req, &extracted_params);\n");
+            }
+            out.push_str(&format!(
+                "            let ({}) = bifrost::tokio::join!({});\n",
+                res_names.join(", "),
+                fut_names.join(", ")
+            ));
+            out.push_str(
+                "            let mut acc = bifrost::app_router::PageAccumulator::new();\n",
+            );
+            for res_var in &res_names {
+                out.push_str(&format!(
+                    "            if let Err(err) = acc.merge({res_var}) {{\n"
+                ));
+                out.push_str(&format!(
+                    "                return bifrost::app_router::handle_loader_error(&pathname, raw_query.as_deref(), &params_vec, err, {has_not_found}, {err_fallbacks});\n"
+                ));
+                out.push_str("            }\n");
+            }
+            out.push_str(&format!(
+                "            acc.into_loaded_page(&pathname, raw_query.as_deref(), &params_vec, {err_fallbacks})\n"
+            ));
+        } else if !layout_ids.is_empty() {
             out.push_str(
                 "            let mut acc = bifrost::app_router::PageAccumulator::new();\n",
             );
@@ -1573,27 +1739,7 @@ fn write_rust_app_router_entry(
                 ));
                 out.push_str("            }\n");
             }
-            if route.has_loader {
-                if page_metas[i].loader_uses_ctx {
-                    out.push_str(
-                        "            let page_ctx = bifrost::Ctx::from_request(&req, extracted_params);\n",
-                    );
-                    out.push_str(&format!(
-                        "            if let Err(err) = acc.merge(__bifrost_page_{i}::load(page_ctx){page_await}) {{\n"
-                    ));
-                } else {
-                    out.push_str("            let _ = &extracted_params;\n");
-                    out.push_str(&format!(
-                        "            if let Err(err) = acc.merge(__bifrost_page_{i}::load(req){page_await}) {{\n"
-                    ));
-                }
-                out.push_str(&format!(
-                    "                return bifrost::app_router::handle_loader_error(&pathname, raw_query.as_deref(), &params_vec, err, {has_not_found}, {err_fallbacks});\n"
-                ));
-                out.push_str("            }\n");
-            } else {
-                out.push_str("            let _ = (&req, &extracted_params);\n");
-            }
+            out.push_str("            let _ = (&req, &extracted_params);\n");
             out.push_str(&format!(
                 "            acc.into_loaded_page(&pathname, raw_query.as_deref(), &params_vec, {err_fallbacks})\n"
             ));
@@ -1816,16 +1962,17 @@ fn is_route_view(name: &str, fw: Framework) -> bool {
 
 fn has_head_export(file_path: &Path) -> bool {
     fs::read_to_string(file_path)
-        .map(|s| re_head_export().is_match(&s))
+        .map(|s| re_head_export().is_match(&strip_code_comments(&s)))
         .unwrap_or(false)
 }
 
 fn metadata_sources(views: &[PathBuf]) -> Result<Vec<MetadataSource>, String> {
     let mut sources = Vec::new();
     for view in views {
-        let Ok(text) = fs::read_to_string(view) else {
+        let Ok(raw) = fs::read_to_string(view) else {
             continue;
         };
+        let text = strip_code_comments(&raw);
         let is_static = re_metadata_export().is_match(&text);
         let is_gen = re_generate_metadata_export().is_match(&text);
         if is_static && is_gen {

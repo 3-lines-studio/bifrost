@@ -1,0 +1,23 @@
+{
+  "name": "server_render_error_500",
+  "description": "Renderer failure returns 500 without leaking raw secret error details",
+  "setup": {
+    "kind": "server",
+    "pattern": "/",
+    "renderer": "error"
+  },
+  "steps": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/"
+      },
+      "expect": {
+        "status": 500,
+        "body_not_contains": [
+          "super-secret-stacktrace"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "name": "client_route_document",
+  "description": "Client route serves HTML document without invoking SSR renderer",
+  "setup": {
+    "kind": "client",
+    "pattern": "/app",
+    "renderer": "buffered"
+  },
+  "steps": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/app"
+      },
+      "expect": {
+        "status": 200,
+        "headers_contains": {
+          "content-type": "text/html"
+        },
+        "body_contains": [
+          "<!doctype html>",
+          "/_bifrost/dist/app.js"
+        ],
+        "render_calls": 0
+      }
+    }
+  ]
+}

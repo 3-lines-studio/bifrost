@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -35,7 +36,20 @@ const (
 	runtimeRetention = 7 * 24 * time.Hour
 	renderQueueWait  = 2 * time.Second
 	renderRetryAfter = "1"
+	rssCheckInterval = 5 * time.Second
 )
+
+func defaultMaxWorkerRSSBytes() int64 {
+	raw := strings.TrimSpace(os.Getenv("BIFROST_MAX_WORKER_RSS_MB"))
+	if raw == "" {
+		return 0
+	}
+	mb, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || mb <= 0 {
+		return 0
+	}
+	return mb * 1024 * 1024
+}
 
 func (a *App) initializeProduction(config Config) error {
 	manifestData, err := fs.ReadFile(config.Assets, "manifest.json")
@@ -130,6 +144,8 @@ func (a *App) Register(mux *http.ServeMux) (err error) {
 		mux.Handle("GET "+pattern, a.runtime.handlers[pattern])
 	}
 	mux.HandleFunc("GET "+dochtml.AssetPrefix+"ready", func(w http.ResponseWriter, request *http.Request) {
+		pressure := a.Pressure()
+		w.Header().Set("X-Bifrost-Pressure", fmt.Sprintf("%.3f", pressure.Pressure))
 		if err := a.Ready(request.Context()); err != nil {
 			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 			return
@@ -176,6 +192,132 @@ func (a *App) Handler() http.Handler {
 	return a.ResolveMarkdown(mux)
 }
 
+// PressureStats reports autoscaling pressure computed from Little's Law
+// offered load per slot: (busy_slots / capacity) * (arrivals / max(admissions, 1)).
+type PressureStats struct {
+	Capacity   int
+	BusySlots  int
+	Arrivals   uint64
+	Admissions uint64
+	Rejected   uint64
+	Pressure   float64
+}
+
+type pressureTracker struct {
+	capacity       int
+	origin         time.Time
+	busySlots      atomic.Int64
+	curSec         atomic.Int64
+	curArrivals    atomic.Uint64
+	curAdmissions  atomic.Uint64
+	curRejected    atomic.Uint64
+	prevArrivals   atomic.Uint64
+	prevAdmissions atomic.Uint64
+	prevRejected   atomic.Uint64
+}
+
+func newPressureTracker(capacity int) *pressureTracker {
+	if capacity < 1 {
+		capacity = 1
+	}
+	return &pressureTracker{capacity: capacity, origin: time.Now()}
+}
+
+func (p *pressureTracker) rotateIfNeeded() {
+	if p == nil {
+		return
+	}
+	nowSec := int64(time.Since(p.origin) / time.Second)
+	prev := p.curSec.Load()
+	if nowSec <= prev {
+		return
+	}
+	if p.curSec.CompareAndSwap(prev, nowSec) {
+		if nowSec == prev+1 {
+			p.prevArrivals.Store(p.curArrivals.Swap(0))
+			p.prevAdmissions.Store(p.curAdmissions.Swap(0))
+			p.prevRejected.Store(p.curRejected.Swap(0))
+		} else {
+			p.prevArrivals.Store(0)
+			p.prevAdmissions.Store(0)
+			p.prevRejected.Store(0)
+			p.curArrivals.Store(0)
+			p.curAdmissions.Store(0)
+			p.curRejected.Store(0)
+		}
+	}
+}
+
+func (p *pressureTracker) recordArrival() {
+	if p == nil {
+		return
+	}
+	p.rotateIfNeeded()
+	p.curArrivals.Add(1)
+}
+
+func (p *pressureTracker) recordAdmission() {
+	if p == nil {
+		return
+	}
+	p.rotateIfNeeded()
+	p.curAdmissions.Add(1)
+}
+
+func (p *pressureTracker) recordRejection() {
+	if p == nil {
+		return
+	}
+	p.rotateIfNeeded()
+	p.curRejected.Add(1)
+}
+
+func (p *pressureTracker) snapshot() PressureStats {
+	if p == nil {
+		return PressureStats{}
+	}
+	p.rotateIfNeeded()
+	busy := int(p.busySlots.Load())
+	arrivals := p.curArrivals.Load() + p.prevArrivals.Load()
+	admissions := p.curAdmissions.Load() + p.prevAdmissions.Load()
+	rejected := p.curRejected.Load() + p.prevRejected.Load()
+	occupancy := float64(busy) / float64(p.capacity)
+	ratio := 1.0
+	if arrivals > 0 {
+		denom := admissions
+		if denom < 1 {
+			denom = 1
+		}
+		ratio = float64(arrivals) / float64(denom)
+	}
+	pressure := 0.0
+	if busy > 0 {
+		pressure = occupancy * ratio
+	} else if rejected > 0 {
+		pressure = float64(arrivals) / float64(p.capacity)
+	}
+	return PressureStats{
+		Capacity:   p.capacity,
+		BusySlots:  busy,
+		Arrivals:   arrivals,
+		Admissions: admissions,
+		Rejected:   rejected,
+		Pressure:   pressure,
+	}
+}
+
+// Pressure returns the current Little's Law autoscaling pressure signal for
+// this app's SSR renderer.
+func (a *App) Pressure() PressureStats {
+	if a == nil || a.runtime == nil || a.runtime.renderer == nil {
+		return PressureStats{}
+	}
+	if reporter, ok := a.runtime.renderer.(interface{ Pressure() PressureStats }); ok {
+		return reporter.Pressure()
+	}
+	return PressureStats{}
+}
+
 // Ready checks whether every renderer process can accept work. Applications
 // with only Static or Client routes are ready when their runtime is compiled.
 func (a *App) Ready(ctx context.Context) error {
@@ -210,8 +352,10 @@ type renderProcess interface {
 type rendererWorker struct {
 	mu                 sync.RWMutex
 	process            renderProcess
+	breaker            *binomialBreaker
 	restartTimes       []time.Time
 	restartLimitLogged bool
+	lastRSSCheck       time.Time
 }
 
 func (w *rendererWorker) current() renderProcess {
@@ -245,10 +389,16 @@ type productionRenderer struct {
 	closing     bool
 	active      sync.WaitGroup
 
-	closeOnce  sync.Once
-	logger     *slog.Logger
-	queueHooks []QueueHook
-	queueWait  time.Duration
+	closeOnce         sync.Once
+	logger            *slog.Logger
+	queueHooks        []QueueHook
+	queueWait         time.Duration
+	pressure          *pressureTracker
+	maxWorkerRSSBytes int64
+}
+
+func (r *productionRenderer) Pressure() PressureStats {
+	return r.pressure.snapshot()
 }
 
 type runtimeLock struct {
@@ -444,17 +594,19 @@ func newProductionRenderer(assets fs.FS, manifest *compiledManifest, concurrency
 			}
 		}
 		renderer := &productionRenderer{
-			assets:      assets,
-			manifest:    manifest,
-			root:        root,
-			attach:      true,
-			workDir:     root,
-			runtimeLock: lock,
-			admission:   make(chan struct{}, concurrency+queue),
-			idle:        make(chan *rendererWorker, concurrency),
-			workers:     make([]*rendererWorker, 0, concurrency),
-			logger:      logger,
-			queueHooks:  slices.Clone(queueHooks),
+			assets:            assets,
+			manifest:          manifest,
+			root:              root,
+			attach:            true,
+			workDir:           root,
+			runtimeLock:       lock,
+			admission:         make(chan struct{}, concurrency+queue),
+			idle:              make(chan *rendererWorker, concurrency),
+			workers:           make([]*rendererWorker, 0, concurrency),
+			logger:            logger,
+			queueHooks:        slices.Clone(queueHooks),
+			pressure:          newPressureTracker(concurrency),
+			maxWorkerRSSBytes: defaultMaxWorkerRSSBytes(),
 		}
 		for index := range concurrency {
 			process, attachErr := renderproc.Attach(socket)
@@ -464,7 +616,7 @@ func newProductionRenderer(assets fs.FS, manifest *compiledManifest, concurrency
 				cancel()
 				return fail(fmt.Errorf("bifrost: attach renderer worker %d: %w", index+1, attachErr))
 			}
-			worker := &rendererWorker{process: process}
+			worker := &rendererWorker{process: process, breaker: newBinomialBreaker(defaultBinomialBreakerConfig())}
 			renderer.workers = append(renderer.workers, worker)
 			renderer.idle <- worker
 		}
@@ -506,7 +658,7 @@ func newProductionRenderer(assets fs.FS, manifest *compiledManifest, concurrency
 			cancel()
 			return fail(fmt.Errorf("bifrost: start renderer worker %d: %w", index+1, startErr))
 		}
-		worker := &rendererWorker{process: process}
+		worker := &rendererWorker{process: process, breaker: newBinomialBreaker(defaultBinomialBreakerConfig())}
 		renderer.workers = append(renderer.workers, worker)
 		renderer.idle <- worker
 	}
@@ -571,6 +723,7 @@ func newDevelopmentRenderer(sourceRoot, devDir string, port int, routesFile stri
 		workers:    []*rendererWorker{worker},
 		logger:     logger,
 		queueHooks: slices.Clone(queueHooks),
+		pressure:   newPressureTracker(1),
 	}, nil
 }
 
@@ -592,6 +745,7 @@ func newAttachedDevelopmentRenderer(socket string, queue int, logger *slog.Logge
 		workers:    []*rendererWorker{worker},
 		logger:     logger,
 		queueHooks: slices.Clone(queueHooks),
+		pressure:   newPressureTracker(1),
 	}, nil
 }
 
@@ -689,6 +843,7 @@ func (r *productionRenderer) Render(ctx context.Context, request renderRequest, 
 	r.lifecycleMu.Unlock()
 	defer r.active.Done()
 
+	r.pressure.recordArrival()
 	wait := r.queueWait
 	if wait <= 0 {
 		wait = renderQueueWait
@@ -717,6 +872,7 @@ func (r *productionRenderer) Render(ctx context.Context, request renderRequest, 
 		}
 	}()
 	busy := func() error {
+		r.pressure.recordRejection()
 		if observeQueue {
 			r.observeQueue(ctx, QueueEvent{Pattern: request.Pattern, Wait: time.Since(started), Err: ErrRendererBusy})
 		}
@@ -764,6 +920,16 @@ func (r *productionRenderer) Render(ctx context.Context, request renderRequest, 
 		}
 	}
 
+	r.pressure.recordAdmission()
+	if r.pressure != nil {
+		r.pressure.busySlots.Add(1)
+		defer r.pressure.busySlots.Add(-1)
+	}
+	if worker.breaker != nil {
+		if ok, cause := worker.breaker.Allow(time.Now()); !ok {
+			return fmt.Errorf("bifrost: renderer circuit open (last error: %s)", cause)
+		}
+	}
 	process := worker.current()
 	if process == nil {
 		return errors.New("bifrost: renderer worker has no process")
@@ -779,13 +945,47 @@ func (r *productionRenderer) Render(ctx context.Context, request renderRequest, 
 	}
 	var unavailable *renderproc.UnavailableError
 	if errors.As(err, &unavailable) {
+		if worker.breaker != nil {
+			worker.breaker.RecordFailure(time.Now(), err.Error())
+		}
 		if r.attach {
 			process.Recover()
 		} else {
 			r.restart(worker, process)
 		}
+	} else if err == nil {
+		if worker.breaker != nil {
+			worker.breaker.RecordSuccess()
+		}
+		if r.maxWorkerRSSBytes > 0 && !r.attach {
+			r.maybeRecycleOversizedWorker(worker, process)
+		}
 	}
 	return err
+}
+
+func (r *productionRenderer) maybeRecycleOversizedWorker(worker *rendererWorker, process renderProcess) {
+	now := time.Now()
+	worker.mu.Lock()
+	if !worker.lastRSSCheck.IsZero() && now.Sub(worker.lastRSSCheck) < rssCheckInterval {
+		worker.mu.Unlock()
+		return
+	}
+	worker.lastRSSCheck = now
+	worker.mu.Unlock()
+
+	pidProvider, ok := process.(interface{ PID() int })
+	if !ok {
+		return
+	}
+	rss, ok := processRSSBytes(pidProvider.PID())
+	if !ok || rss <= r.maxWorkerRSSBytes {
+		return
+	}
+	if r.logger != nil {
+		r.logger.Info("bifrost recycling oversized renderer worker", "rss_bytes", rss, "limit_bytes", r.maxWorkerRSSBytes)
+	}
+	r.restart(worker, process)
 }
 
 func (r *productionRenderer) observeQueue(ctx context.Context, event QueueEvent) {
@@ -843,6 +1043,11 @@ func (r *productionRenderer) Ready(ctx context.Context) error {
 		return errors.New("bifrost: renderer has no workers")
 	}
 	for index, worker := range r.workers {
+		r.pressure.recordAdmission()
+		if r.pressure != nil {
+			r.pressure.busySlots.Add(1)
+			defer r.pressure.busySlots.Add(-1)
+		}
 		process := worker.current()
 		if process == nil {
 			return fmt.Errorf("bifrost: renderer worker %d has no process", index+1)

@@ -78,12 +78,69 @@ func hasRustRouterFile(root string) bool {
 	})
 }
 
+// stripRustComments removes // line comments and /* ... */ (including nested)
+// block comments while preserving newlines and string literals so regex
+// inspection is never fooled by commented-out declarations.
+func stripRustComments(src string) string {
+	var out strings.Builder
+	out.Grow(len(src))
+	n := len(src)
+	for i := 0; i < n; {
+		if src[i] == '/' && i+1 < n && src[i+1] == '/' {
+			i += 2
+			for i < n && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if src[i] == '/' && i+1 < n && src[i+1] == '*' {
+			i += 2
+			depth := 1
+			for i < n && depth > 0 {
+				if src[i] == '/' && i+1 < n && src[i+1] == '*' {
+					depth++
+					i += 2
+				} else if src[i] == '*' && i+1 < n && src[i+1] == '/' {
+					depth--
+					i += 2
+				} else {
+					if src[i] == '\n' {
+						out.WriteByte('\n')
+					}
+					i++
+				}
+			}
+			out.WriteByte(' ')
+			continue
+		}
+		if src[i] == '"' {
+			start := i
+			i++
+			for i < n {
+				if src[i] == '\\' && i+1 < n {
+					i += 2
+				} else if src[i] == '"' {
+					i++
+					break
+				} else {
+					i++
+				}
+			}
+			out.WriteString(src[start:i])
+			continue
+		}
+		out.WriteByte(src[i])
+		i++
+	}
+	return out.String()
+}
+
 func inspectRustPage(filePath string) (rustPageMeta, error) {
 	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return rustPageMeta{}, err
 	}
-	text := string(data)
+	text := stripRustComments(string(data))
 	meta := rustPageMeta{
 		HasLoader: rustPubLoadRe.MatchString(text),
 		HasStatic: rustPubStaticRe.MatchString(text),
@@ -111,7 +168,7 @@ func inspectRustServer(routeRoot string) (rustServerMeta, error) {
 	if err != nil {
 		return rustServerMeta{}, err
 	}
-	text := string(data)
+	text := stripRustComments(string(data))
 	return rustServerMeta{
 		File:         file,
 		HasConfigure: rustPubConfigureRe.MatchString(text),
@@ -156,7 +213,7 @@ func discoverRustDirs(root string) ([]rustDir, error) {
 		if err != nil {
 			return err
 		}
-		text := string(data)
+		text := stripRustComments(string(data))
 		if name == "route.rs" {
 			rec.RouteFile = filePath
 			for _, method := range []string{"get", "post", "put", "patch", "delete", "head", "options"} {

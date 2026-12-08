@@ -1,3 +1,4 @@
+use crate::ctx::HeaderReadTracker;
 use crate::dochtml::{ASSET_PREFIX, DEV_PREFIX, Shell, escape_script_json};
 use crate::error::{Error, LoaderError};
 use crate::hooks::{Hooks, LoadEvent, QueueEvent, RenderEvent, ResponseEvent};
@@ -13,7 +14,7 @@ use crate::renderer::{
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Request, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 #[cfg(feature = "dev")]
 use axum::routing::any;
@@ -39,7 +40,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 #[cfg(feature = "dev")]
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 const DEFAULT_CACHE_CONTROL: &str = "private, no-cache, no-store, max-age=0, must-revalidate";
 pub const NAVIGATION_MEDIA_TYPE: &str = "application/vnd.bifrost.navigation+json";
@@ -79,6 +80,7 @@ pub struct RouteDecl {
     pub view: String,
     pub kind: RouteKind,
     pub framework: Option<String>,
+    pub max_concurrency: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -265,6 +267,7 @@ struct ResponseObserver {
     bytes: usize,
     hooks: Hooks,
     emitted: bool,
+    completed_cleanly: bool,
 }
 
 impl ResponseObserver {
@@ -286,7 +289,11 @@ impl ResponseObserver {
 impl Drop for ResponseObserver {
     fn drop(&mut self) {
         if !self.emitted {
-            self.finish(Some("client aborted stream".to_string()));
+            if self.completed_cleanly {
+                self.finish(None);
+            } else {
+                self.finish(Some("client aborted stream".to_string()));
+            }
         }
     }
 }
@@ -315,6 +322,11 @@ impl HttpBody for StreamingPageBody {
             return Poll::Ready(Some(Ok(Frame::data(pre))));
         }
         if self.done {
+            // Post-response bookkeeping runs AFTER the final HTML byte (`suffix`)
+            // has already been handed to the HTTP transport.
+            if let Some(ref mut obs) = self.observer {
+                obs.finish(None);
+            }
             return Poll::Ready(None);
         }
         match self.chunks.poll_recv(cx) {
@@ -334,19 +346,21 @@ impl HttpBody for StreamingPageBody {
             }
             Poll::Ready(None) => {
                 self.done = true;
-                let res = match self.suffix.take() {
+                match self.suffix.take() {
                     Some(suf) => {
                         if let Some(ref mut obs) = self.observer {
                             obs.bytes += suf.len();
+                            obs.completed_cleanly = true;
                         }
                         Poll::Ready(Some(Ok(Frame::data(suf))))
                     }
-                    None => Poll::Ready(None),
-                };
-                if let Some(ref mut obs) = self.observer {
-                    obs.finish(None);
+                    None => {
+                        if let Some(ref mut obs) = self.observer {
+                            obs.finish(None);
+                        }
+                        Poll::Ready(None)
+                    }
                 }
-                res
             }
             Poll::Pending => Poll::Pending,
         }
@@ -411,9 +425,129 @@ impl CachedPage {
 
 const PAGE_CACHE_MAX_ENTRIES: usize = 256;
 const PAGE_CACHE_MAX_BYTES: usize = 256 * 1024;
+const PAGE_CACHE_MAX_VARIANTS: usize = 32;
+
+#[derive(Clone)]
+enum CacheBucket {
+    Single(CachedPage),
+    Varied {
+        vary_headers: Vec<HeaderName>,
+        variants: Vec<(Vec<Vec<u8>>, CachedPage)>,
+    },
+}
+
+impl CacheBucket {
+    fn newest_stale_until(&self) -> Instant {
+        match self {
+            CacheBucket::Single(p) => p.stale_until,
+            CacheBucket::Varied { variants, .. } => variants
+                .iter()
+                .map(|(_, p)| p.stale_until)
+                .max()
+                .unwrap_or_else(Instant::now),
+        }
+    }
+
+    fn oldest_fresh_until(&self) -> Instant {
+        match self {
+            CacheBucket::Single(p) => p.fresh_until,
+            CacheBucket::Varied { variants, .. } => variants
+                .iter()
+                .map(|(_, p)| p.fresh_until)
+                .min()
+                .unwrap_or_else(Instant::now),
+        }
+    }
+}
+
+fn extract_vary_key(req_headers: &HeaderMap, vary_headers: &[HeaderName]) -> Vec<Vec<u8>> {
+    vary_headers
+        .iter()
+        .map(|name| {
+            let mut joined = Vec::new();
+            for (idx, val) in req_headers.get_all(name).iter().enumerate() {
+                if idx > 0 {
+                    joined.extend_from_slice(b", ");
+                }
+                joined.extend_from_slice(val.as_bytes());
+            }
+            joined
+        })
+        .collect()
+}
+
+/// Evaluates whether a loader response is safe to store in the shared in-memory
+/// SWR cache and returns the normalized list of extra `Vary` headers (excluding
+/// `Accept` and `Accept-Encoding`, which are handled structurally).
+/// Returns `None` if caching must be skipped (`Set-Cookie`, private/no-store
+/// `Cache-Control`, or `Vary: *`).
+fn resolve_cache_vary_headers(
+    response_headers: &mut HeaderMap,
+    tracked_reads: &[String],
+) -> Option<Vec<HeaderName>> {
+    if response_headers.contains_key(header::SET_COOKIE) {
+        return None;
+    }
+    for val in response_headers.get_all(header::CACHE_CONTROL) {
+        if let Ok(s) = val.to_str() {
+            for part in s.split(',') {
+                let token = part.trim();
+                if token.eq_ignore_ascii_case("private")
+                    || token.eq_ignore_ascii_case("no-store")
+                    || token.eq_ignore_ascii_case("no-cache")
+                {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let mut explicit_vary: Vec<String> = Vec::new();
+    for val in response_headers.get_all(header::VARY) {
+        if let Ok(s) = val.to_str() {
+            for token in s.split(',') {
+                let t = token.trim().to_ascii_lowercase();
+                if t == "*" {
+                    return None;
+                }
+                if !t.is_empty() && !explicit_vary.iter().any(|x| x == &t) {
+                    explicit_vary.push(t);
+                }
+            }
+        }
+    }
+
+    let mut vary_names: Vec<HeaderName> = Vec::new();
+    for raw in explicit_vary.iter().chain(tracked_reads.iter()) {
+        if matches!(
+            raw.as_str(),
+            "accept" | "accept-encoding" | "cookie" | "authorization"
+        ) {
+            continue;
+        }
+        if let Ok(name) = HeaderName::from_bytes(raw.as_bytes())
+            && !vary_names.contains(&name)
+        {
+            vary_names.push(name);
+        }
+    }
+    vary_names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+
+    // Ensure auto-tracked headers are also emitted in the HTTP `Vary` response header
+    // so downstream CDNs and proxies never cross-serve personalized variants.
+    for name in &vary_names {
+        if !explicit_vary.iter().any(|x| x == name.as_str())
+            && let Ok(hv) = HeaderValue::from_str(name.as_str())
+        {
+            response_headers.append(header::VARY, hv);
+        }
+    }
+
+    Some(vary_names)
+}
 
 struct PageCache {
-    entries: RwLock<HashMap<String, CachedPage>>,
+    entries: RwLock<HashMap<String, CacheBucket>>,
     refreshing: RwLock<std::collections::HashSet<String>>,
 }
 
@@ -425,9 +559,24 @@ impl PageCache {
         })
     }
 
-    fn get(&self, key: &str, now: Instant) -> Option<(CachedPage, bool)> {
+    fn get(
+        &self,
+        key: &str,
+        req_headers: &HeaderMap,
+        now: Instant,
+    ) -> Option<(CachedPage, bool)> {
         let guard = self.entries.read().ok()?;
-        let entry = guard.get(key)?;
+        let bucket = guard.get(key)?;
+        let entry = match bucket {
+            CacheBucket::Single(p) => p,
+            CacheBucket::Varied {
+                vary_headers,
+                variants,
+            } => {
+                let req_key = extract_vary_key(req_headers, vary_headers);
+                &variants.iter().find(|(k, _)| *k == req_key)?.1
+            }
+        };
         if now < entry.fresh_until {
             Some((entry.clone(), false))
         } else if now < entry.stale_until {
@@ -437,23 +586,66 @@ impl PageCache {
         }
     }
 
-    fn insert(&self, key: String, entry: CachedPage) {
+    fn insert(
+        &self,
+        key: String,
+        vary_headers: Vec<HeaderName>,
+        req_headers: &HeaderMap,
+        entry: CachedPage,
+    ) {
         let Ok(mut guard) = self.entries.write() else {
             return;
         };
         if guard.len() >= PAGE_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
             let now = Instant::now();
-            guard.retain(|_, v| now < v.stale_until);
+            guard.retain(|_, b| now < b.newest_stale_until());
             if guard.len() >= PAGE_CACHE_MAX_ENTRIES
                 && let Some(oldest) = guard
                     .iter()
-                    .min_by_key(|(_, v)| v.fresh_until)
+                    .min_by_key(|(_, b)| b.oldest_fresh_until())
                     .map(|(k, _)| k.clone())
             {
                 guard.remove(&oldest);
             }
         }
-        guard.insert(key, entry);
+        if vary_headers.is_empty() {
+            guard.insert(key, CacheBucket::Single(entry));
+            return;
+        }
+        let vkey = extract_vary_key(req_headers, &vary_headers);
+        match guard.get_mut(&key) {
+            Some(CacheBucket::Varied {
+                vary_headers: existing_hdrs,
+                variants,
+            }) if *existing_hdrs == vary_headers => {
+                if let Some((_, slot)) = variants.iter_mut().find(|(k, _)| *k == vkey) {
+                    *slot = entry;
+                } else {
+                    if variants.len() >= PAGE_CACHE_MAX_VARIANTS {
+                        let now = Instant::now();
+                        variants.retain(|(_, p)| now < p.stale_until);
+                        if variants.len() >= PAGE_CACHE_MAX_VARIANTS
+                            && let Some((idx, _)) = variants
+                                .iter()
+                                .enumerate()
+                                .min_by_key(|(_, (_, p))| p.fresh_until)
+                        {
+                            variants.remove(idx);
+                        }
+                    }
+                    variants.push((vkey, entry));
+                }
+            }
+            _ => {
+                guard.insert(
+                    key,
+                    CacheBucket::Varied {
+                        vary_headers,
+                        variants: vec![(vkey, entry)],
+                    },
+                );
+            }
+        }
     }
 
     fn try_begin_refresh(&self, key: &str) -> bool {
@@ -530,6 +722,7 @@ struct ServerRouteState {
     hooks: Hooks,
     navigation_view: Option<String>,
     navigation_build: Option<String>,
+    route_gate: Option<Arc<Semaphore>>,
     is_dev: bool,
 }
 
@@ -626,7 +819,7 @@ async fn handle_server_route_inner(
         } else {
             format!("html:{pq}")
         };
-        if let Some((cached, is_stale)) = cache.get(&key, Instant::now()) {
+        if let Some((cached, is_stale)) = cache.get(&key, req.headers(), Instant::now()) {
             if is_stale && cache.try_begin_refresh(&key) {
                 let bg_state = Arc::clone(&state);
                 let bg_req = crate::app_router::clone_request_head(&req);
@@ -723,7 +916,7 @@ async fn handle_server_route_uncached(
 #[allow(clippy::too_many_arguments)]
 async fn handle_server_route_render(
     state: Arc<ServerRouteState>,
-    req: Request,
+    mut req: Request,
     req_started: Option<Instant>,
     want_gzip: bool,
     effective_cache: HeaderValue,
@@ -732,8 +925,16 @@ async fn handle_server_route_render(
     is_markdown: bool,
     cache_key: Option<String>,
 ) -> RouteOutcome {
+    let req_headers_for_cache = cache_key.as_ref().map(|_| req.headers().clone());
+    let header_tracker = if cache_key.is_some() {
+        let tracker = HeaderReadTracker::new();
+        req.extensions_mut().insert(tracker.clone());
+        Some(tracker)
+    } else {
+        None
+    };
 
-    let loaded = match &state.loader {
+    let mut loaded = match &state.loader {
         Some(loader) => {
             let load_started = (!state.hooks.load_hooks.is_empty()).then(Instant::now);
             let res = loader(req).await;
@@ -768,6 +969,16 @@ async fn handle_server_route_render(
         },
     };
 
+    let tracked_reads = header_tracker
+        .as_ref()
+        .map(HeaderReadTracker::snapshot)
+        .unwrap_or_default();
+    let cache_vary_headers = if cache_key.is_some() {
+        resolve_cache_vary_headers(&mut loaded.headers, &tracked_reads)
+    } else {
+        None
+    };
+
     if loaded.props_json.len() > state.limits.max_props_bytes {
         let msg = "page props exceed limit";
         return RouteOutcome::Immediate {
@@ -797,6 +1008,32 @@ async fn handle_server_route_render(
                 });
             }))
         };
+
+    let _route_permit = match &state.route_gate {
+        Some(gate) => match gate.try_acquire() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                if !state.hooks.queue_hooks.is_empty() {
+                    state.hooks.observe_queue(&QueueEvent {
+                        pattern: state.pattern.clone(),
+                        wait: Duration::ZERO,
+                        error: Some("route concurrency limit reached".to_string()),
+                    });
+                }
+                let resp = Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .header(header::RETRY_AFTER, "1")
+                    .body(Body::from("Service Unavailable"))
+                    .unwrap();
+                return RouteOutcome::Immediate {
+                    response: resp,
+                    bytes: 19,
+                    error: Some("route concurrency limit reached".to_string()),
+                };
+            }
+        },
+        None => None,
+    };
 
     let render_started = (!state.hooks.render_hooks.is_empty()).then(Instant::now);
     let render_res = state.renderer.render_with_queue(render_req, queue_cb).await;
@@ -842,8 +1079,13 @@ async fn handle_server_route_render(
                 };
                 let md_bytes = Bytes::from(md);
                 let len = md_bytes.len();
-                if let (Some(cache), Some(key), Some((ttl, swr))) =
-                    (&state.page_cache, cache_key, effective_policy)
+                if let (Some(cache), Some(key), Some((ttl, swr)), Some(vary_hdrs), Some(req_hdrs)) = (
+                    &state.page_cache,
+                    cache_key,
+                    effective_policy,
+                    cache_vary_headers,
+                    req_headers_for_cache.as_ref(),
+                )
                     && loaded.status == StatusCode::OK
                     && len <= PAGE_CACHE_MAX_BYTES
                 {
@@ -857,7 +1099,7 @@ async fn handle_server_route_render(
                         fresh_until: now + ttl,
                         stale_until: now + ttl + swr,
                     };
-                    cache.insert(key, entry);
+                    cache.insert(key, vary_hdrs, req_hdrs, entry);
                 }
                 let resp = Response::builder()
                     .status(loaded.status)
@@ -888,8 +1130,13 @@ async fn handle_server_route_render(
             let html = state
                 .shell
                 .render_buffered(&head, &body, &safe_json, &loaded.document);
-            if let (Some(cache), Some(key), Some((ttl, swr))) =
-                (&state.page_cache, cache_key, effective_policy)
+            if let (Some(cache), Some(key), Some((ttl, swr)), Some(vary_hdrs), Some(req_hdrs)) = (
+                &state.page_cache,
+                cache_key,
+                effective_policy,
+                cache_vary_headers,
+                req_headers_for_cache.as_ref(),
+            )
                 && loaded.status == StatusCode::OK
                 && html.len() <= PAGE_CACHE_MAX_BYTES
             {
@@ -909,7 +1156,7 @@ async fn handle_server_route_render(
                     stale_until: now + ttl + swr,
                 };
                 let (response, bytes) = entry.to_response(want_gzip);
-                cache.insert(key, entry);
+                cache.insert(key, vary_hdrs, req_hdrs, entry);
                 return RouteOutcome::Immediate {
                     response,
                     bytes,
@@ -978,8 +1225,13 @@ async fn handle_server_route_render(
                 };
                 let md_bytes = Bytes::from(md);
                 let len = md_bytes.len();
-                if let (Some(cache), Some(key), Some((ttl, swr))) =
-                    (&state.page_cache, cache_key, effective_policy)
+                if let (Some(cache), Some(key), Some((ttl, swr)), Some(vary_hdrs), Some(req_hdrs)) = (
+                    &state.page_cache,
+                    cache_key,
+                    effective_policy,
+                    cache_vary_headers,
+                    req_headers_for_cache.as_ref(),
+                )
                     && loaded.status == StatusCode::OK
                     && len <= PAGE_CACHE_MAX_BYTES
                 {
@@ -993,7 +1245,7 @@ async fn handle_server_route_render(
                         fresh_until: now + ttl,
                         stale_until: now + ttl + swr,
                     };
-                    cache.insert(key, entry);
+                    cache.insert(key, vary_hdrs, req_hdrs, entry);
                 }
                 let resp = Response::builder()
                     .status(loaded.status)
@@ -1030,6 +1282,7 @@ async fn handle_server_route_render(
                 bytes: 0,
                 hooks: state.hooks.clone(),
                 emitted: false,
+                completed_cleanly: false,
             });
             let stream = StreamingPageBody {
                 preamble: Some(preamble),
@@ -1126,7 +1379,11 @@ fn render_error_response(state: &ServerRouteState, message: &str) -> Response {
     if let Some(ref handler) = state.hooks.error_handler {
         return handler(&state.pattern, message);
     }
-    (StatusCode::INTERNAL_SERVER_ERROR, message.to_string()).into_response()
+    if state.is_dev {
+        (StatusCode::INTERNAL_SERVER_ERROR, message.to_string()).into_response()
+    } else {
+        (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response()
+    }
 }
 
 fn build_navigation_response(
@@ -1857,6 +2114,10 @@ pub async fn compile_runtime(
                 } else {
                     None
                 };
+                let route_gate = decl
+                    .max_concurrency
+                    .filter(|&n| n > 0)
+                    .map(|n| Arc::new(Semaphore::new(n)));
                 let state = Arc::new(ServerRouteState {
                     pattern: decl.pattern.clone(),
                     renderer: r,
@@ -1871,6 +2132,7 @@ pub async fn compile_runtime(
                     hooks: hooks.clone(),
                     navigation_view: nav_view,
                     navigation_build: nav_build,
+                    route_gate,
                     is_dev: dev_dir.is_some(),
                 });
                 router = router.route(&route_pat, get(handle_server_route).with_state(state));
@@ -2044,7 +2306,7 @@ pub async fn compile_runtime(
         }
     }
 
-    // Health check: GET /_bifrost/ready
+    // Health check: GET /_bifrost/ready (includes X-Bifrost-Pressure autoscaling signal)
     let health_renderer = renderer.clone();
     router = router.route(
         &format!("{ASSET_PREFIX}ready"),
@@ -2052,11 +2314,23 @@ pub async fn compile_runtime(
             let r = health_renderer.clone();
             async move {
                 match r {
-                    Some(renderer) => match renderer.health().await {
-                        Ok(()) => StatusCode::NO_CONTENT,
-                        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
-                    },
-                    None => StatusCode::NO_CONTENT,
+                    Some(renderer) => {
+                        let snap = renderer.pressure();
+                        let status = match renderer.health().await {
+                            Ok(()) => StatusCode::NO_CONTENT,
+                            Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+                        };
+                        Response::builder()
+                            .status(status)
+                            .header("x-bifrost-pressure", format!("{:.3}", snap.pressure))
+                            .body(Body::empty())
+                            .unwrap()
+                    }
+                    None => Response::builder()
+                        .status(StatusCode::NO_CONTENT)
+                        .header("x-bifrost-pressure", "0.000")
+                        .body(Body::empty())
+                        .unwrap(),
                 }
             }
         }),

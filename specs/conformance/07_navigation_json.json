@@ -1,0 +1,41 @@
+{
+  "name": "navigation_json",
+  "description": "Navigation Accept header returns JSON payload with head and props and Vary: Accept",
+  "setup": {
+    "kind": "server",
+    "pattern": "/",
+    "navigation": true,
+    "renderer": "buffered",
+    "head": "<title>NavTitle</title>",
+    "body": "<main>body-ignored-in-nav</main>",
+    "loader": {
+      "props": {
+        "page": "home"
+      }
+    }
+  },
+  "steps": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/",
+        "headers": {
+          "Accept": "application/vnd.bifrost.navigation+json"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "headers_contains": {
+          "content-type": "application/vnd.bifrost.navigation+json",
+          "vary": "Accept"
+        },
+        "body_contains": [
+          "NavTitle",
+          "\"page\":\"home\""
+        ],
+        "loader_calls": 1,
+        "render_calls": 1
+      }
+    }
+  ]
+}

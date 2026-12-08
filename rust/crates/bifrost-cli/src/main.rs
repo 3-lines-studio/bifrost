@@ -831,4 +831,50 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn prepare_rust_app_router_joins_layout_and_page_loaders_concurrently() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bifrost-cli-join-loaders-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let app = tmp.join("app");
+        std::fs::create_dir_all(app.join("blog")).unwrap();
+        std::fs::write(
+            tmp.join("package.json"),
+            r#"{"dependencies":{"svelte":"^5.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("layout.rs"),
+            "use bifrost::prelude::*;\npub async fn load(_ctx: Ctx) -> LoaderResult<serde_json::Value> { Ok(serde_json::json!({\"site\":\"bifrost\"})) }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("blog/layout.rs"),
+            "use bifrost::prelude::*;\npub async fn load(_ctx: Ctx) -> LoaderResult<serde_json::Value> { Ok(serde_json::json!({\"section\":\"blog\"})) }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("blog/page.rs"),
+            "use bifrost::prelude::*;\npub async fn load(_ctx: Ctx) -> LoaderResult<serde_json::Value> { Ok(serde_json::json!({\"title\":\"hello\"})) }\n",
+        )
+        .unwrap();
+        std::fs::write(app.join("blog/page.svelte"), "<h1>Blog</h1>\n").unwrap();
+
+        prepare_rust_app_router(&tmp, &app, 0, 0).unwrap();
+        let generated = std::fs::read_to_string(tmp.join(".bifrost/app/app_router.rs")).unwrap();
+        assert!(
+            generated.contains("bifrost::tokio::join!(__bifrost_lay_fut_0, __bifrost_lay_fut_1, __bifrost_page_fut)"),
+            "expected concurrent tokio::join! for 2 layouts + page, got:\n{generated}"
+        );
+        // Deterministic merge order: outermost -> innermost -> page
+        let idx0 = generated.find("acc.merge(__bifrost_lay_res_0)").unwrap();
+        let idx1 = generated.find("acc.merge(__bifrost_lay_res_1)").unwrap();
+        let idxp = generated.find("acc.merge(__bifrost_page_res)").unwrap();
+        assert!(idx0 < idx1 && idx1 < idxp);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

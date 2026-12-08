@@ -1,0 +1,28 @@
+{
+  "name": "markdown_md_suffix",
+  "description": "GET /docs.md resolves /docs and returns text/markdown",
+  "setup": {
+    "kind": "server",
+    "pattern": "/docs",
+    "renderer": "buffered",
+    "head": "<title>Docs</title>",
+    "body": "<main><h1>Suffix Docs</h1></main>"
+  },
+  "steps": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/docs.md"
+      },
+      "expect": {
+        "status": 200,
+        "headers_contains": {
+          "content-type": "text/markdown"
+        },
+        "body_contains": [
+          "# Suffix Docs"
+        ]
+      }
+    }
+  ]
+}

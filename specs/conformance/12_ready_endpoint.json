@@ -1,0 +1,21 @@
+{
+  "name": "ready_endpoint",
+  "description": "/_bifrost/ready returns 204 when renderer is healthy",
+  "setup": {
+    "kind": "server",
+    "pattern": "/",
+    "renderer": "buffered"
+  },
+  "steps": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/_bifrost/ready"
+      },
+      "expect": {
+        "status": 204,
+        "body_empty": true
+      }
+    }
+  ]
+}
