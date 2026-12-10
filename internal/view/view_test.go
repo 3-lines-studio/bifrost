@@ -206,6 +206,19 @@ func TestSvelteViewNavigationAndMetadataModules(t *testing.T) {
 			t.Fatalf("Svelte ViewModule missing %q:\n%s", want, out.Main)
 		}
 	}
+
+	serverEntry := svelte.ServerEntry(`"./page.ts"`)
+	for _, want := range []string{
+		`if (options?.headOnly)`,
+		`<meta name="bifrost-svelte-head">`,
+	} {
+		if !strings.Contains(serverEntry, want) {
+			t.Fatalf("Svelte ServerEntry missing %q:\n%s", want, serverEntry)
+		}
+	}
+	if strings.Contains(serverEntry, `options?.headOnly && typeof renderHead`) {
+		t.Fatalf("Svelte ServerEntry must return metaHead on headOnly without rendering <svelte:head>:\n%s", serverEntry)
+	}
 }
 
 func TestServerEntriesAvoidStaticOptionalHeadAccess(t *testing.T) {

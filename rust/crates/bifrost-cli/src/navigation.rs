@@ -230,7 +230,7 @@ export function start(page) {
   const build = buildNode?.content;
   let documentClasses = (buildNode?.dataset.documentClass || "").split(/\s+/).filter(Boolean);
   const headStart = document.querySelector('meta[name="bifrost-head-start"]');
-  const headEnd = document.querySelector('meta[name="bifrost-head-end"]');
+  const headEnd = document.querySelector('meta[name="bifrost-svelte-head"]') || document.querySelector('meta[name="bifrost-head-end"]');
   const props = JSON.parse(propsNode.textContent || "{}");
   let pending;
   let renderedURL = new URL(location.href);

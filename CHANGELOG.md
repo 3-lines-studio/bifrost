@@ -2,6 +2,12 @@
 
 Notable changes, newest first. Releases are tagged `vMAJOR.MINOR.PATCH`.
 
+## v1.5.2
+
+### Svelte 5 navigation
+
+- Fixed Svelte 5 SPA navigation deleting `<link rel="stylesheet">` tags from `<head>`: Bifrost now emits a `<meta name="bifrost-svelte-head">` boundary between server-managed `metadata` and Svelte-managed `<svelte:head>` nodes, stops client head diffing before that boundary, and returns only `metaHead` on `headOnly` navigation requests (matching React and Solid and avoiding redundant SSR during SPA transitions) in both Go and Rust.
+
 ## v1.5.1
 
 ### Mixed view frameworks

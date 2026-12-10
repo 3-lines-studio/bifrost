@@ -185,6 +185,9 @@ func TestWriteEntriesSplitsNavigationPerFramework(t *testing.T) {
 	if !strings.Contains(string(svelteRouter), `"^/$"`) {
 		t.Fatalf("svelte router missing cross-framework route pattern for /:\n%s", svelteRouter)
 	}
+	if !strings.Contains(string(svelteRouter), `meta[name="bifrost-svelte-head"]`) {
+		t.Fatalf("svelte router must stop head diffing before bifrost-svelte-head boundary:\n%s", svelteRouter)
+	}
 	for _, apiFile := range []string{"navigation-api.ts", "navigation-api.svelte", "navigation-shell.svelte"} {
 		if _, err := os.Stat(filepath.Join(output, "entries", apiFile)); err != nil {
 			t.Fatalf("missing %s: %v", apiFile, err)
