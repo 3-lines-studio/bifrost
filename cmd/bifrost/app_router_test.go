@@ -1386,9 +1386,9 @@ func TestAppRouterMixedReactAndSveltePages(t *testing.T) {
 		"app/layout.tsx": `export const metadata = { title: "React App" };
 export default function Layout({ children }: { children: any }) { return <div>{children}</div> }
 `,
-		"app/page.tsx":      "export default function Page() { return <h1>React Home</h1> }\n",
-		"app/not-found.tsx": "export default function NotFound() { return <h1>React 404</h1> }\n",
-		"app/layout.svelte": "<script module>\nexport const metadata = { title: \"Svelte Shell\" };\n</script>\n<script>let { children } = $props();</script><main>{@render children()}</main>",
+		"app/page.tsx":          "export default function Page() { return <h1>React Home</h1> }\n",
+		"app/not-found.tsx":     "export default function NotFound() { return <h1>React 404</h1> }\n",
+		"app/layout.svelte":     "<script module>\nexport const metadata = { title: \"Svelte Shell\" };\n</script>\n<script>let { children } = $props();</script><main>{@render children()}</main>",
 		"app/about/page.svelte": `<script>let { message } = $props();</script><h1>{message}</h1>`,
 		"app/about/page.go": `package about
 

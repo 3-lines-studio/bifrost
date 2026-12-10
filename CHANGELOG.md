@@ -2,6 +2,18 @@
 
 Notable changes, newest first. Releases are tagged `vMAJOR.MINOR.PATCH`.
 
+## v1.5.1
+
+### Mixed view frameworks
+
+- App Router projects in Go and Rust now support mixed React/Solid and Svelte pages side by side (`page.tsx` and `page.svelte`), enabling incremental page-by-page migrations. Layouts, templates, boundaries, metadata, and `virtual:bifrost/navigation` stay scoped per framework, and cross-framework navigations fall back cleanly to document loads.
+
+### Runtime & performance
+
+- Vary-safe in-memory stale-while-revalidate (SWR) page cache, Little's Law pressure admission, binomial circuit breaker, parallel loaders, and shared Go/Rust conformance specs.
+- Builder now emits `navigation-api` files even when no routes enable SPA navigation.
+- Rust backend & CLI performance and feature parity improvements (`AppPlugin`, `commands/`, dynamic cache, scoped middleware, `page.rs` actions, lazy worker scaling, and `:port` `BIFROST_ADDR` normalization).
+
 ## v1.4.0
 
 ### View frameworks
