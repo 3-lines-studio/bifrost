@@ -124,6 +124,7 @@ async fn run_build(args: &[String]) -> Result<(), String> {
     let mut source_maps = false;
     let mut host_bun = true;
     let mut embed_bun = false;
+    let mut aot = false;
     let mut vite_config = String::new();
     let mut target = String::new();
     let mut asset_base = String::new();
@@ -167,6 +168,7 @@ async fn run_build(args: &[String]) -> Result<(), String> {
                 "sourcemaps" => source_maps = parse_bool_val(inline)?,
                 "host-bun" => host_bun = parse_bool_val(inline)?,
                 "embed-bun" => embed_bun = parse_bool_val(inline)?,
+                "aot" => aot = parse_bool_val(inline)?,
                 "vite-config" => vite_config = take_value(args, &mut i, inline, name)?,
                 "target" => target = take_value(args, &mut i, inline, name)?,
                 "asset-base" => asset_base = take_value(args, &mut i, inline, name)?,
@@ -190,6 +192,7 @@ async fn run_build(args: &[String]) -> Result<(), String> {
                         "  --target <os/arch>         Cross-compile target (e.g. linux/amd64)"
                     );
                     eprintln!("  --embed-bun                Embed Bun runtime inside assets");
+                    eprintln!("  --aot                      Compile Bun + SSR views ahead of time (requires Bun 1.5+; implies --embed-bun)");
                     eprintln!("  --export <dir>             Export static site to <dir>");
                     eprintln!("  --oci <tar>                Package into an OCI image tarball");
                     return Ok(());
@@ -218,7 +221,7 @@ async fn run_build(args: &[String]) -> Result<(), String> {
 
     let project_root = resolve_cargo_project(&dir, &package)?;
     let route_root = is_rust_app_router(&project_root);
-    let effective_host_bun = host_bun && !embed_bun;
+    let effective_host_bun = host_bun && !embed_bun && !aot;
 
     let mut has_server_routes = false;
     let mut build_opts = BuildOptions {
@@ -228,6 +231,7 @@ async fn run_build(args: &[String]) -> Result<(), String> {
         static_workers,
         source_maps,
         host_bun: effective_host_bun,
+        aot,
         vite_config,
         asset_base,
         target_os: target_os.clone(),

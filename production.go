@@ -565,20 +565,22 @@ func newProductionRenderer(assets fs.FS, manifest *compiledManifest, concurrency
 	if err := extractVerifiedArtifact(assets, root, *manifest.manifest.Runtime, 0o700); err != nil {
 		return fail(err)
 	}
-	extracted := make(map[string]struct{})
-	for _, view := range manifest.views {
-		if view.Server == nil {
-			continue
-		}
-		serverFiles := append([]protocol.FileRef{view.Server.Entry}, view.Server.Imports...)
-		for _, file := range serverFiles {
-			if _, exists := extracted[file.Path]; exists {
+	if manifest.manifest.RuntimeKind != "aot" {
+		extracted := make(map[string]struct{})
+		for _, view := range manifest.views {
+			if view.Server == nil {
 				continue
 			}
-			if err := extractArtifact(assets, root, file, 0o600); err != nil {
-				return fail(err)
+			serverFiles := append([]protocol.FileRef{view.Server.Entry}, view.Server.Imports...)
+			for _, file := range serverFiles {
+				if _, exists := extracted[file.Path]; exists {
+					continue
+				}
+				if err := extractArtifact(assets, root, file, 0o600); err != nil {
+					return fail(err)
+				}
+				extracted[file.Path] = struct{}{}
 			}
-			extracted[file.Path] = struct{}{}
 		}
 	}
 	if socket := os.Getenv("BIFROST_RENDERER_SOCKET"); socket != "" {
@@ -934,7 +936,10 @@ func (r *productionRenderer) Render(ctx context.Context, request renderRequest, 
 	if process == nil {
 		return errors.New("bifrost: renderer worker has no process")
 	}
-	entry := filepath.Join(r.root, filepath.FromSlash(request.Entry))
+	entry := request.Entry
+	if r.manifest == nil || r.manifest.manifest.RuntimeKind != "aot" {
+		entry = filepath.Join(r.root, filepath.FromSlash(request.Entry))
+	}
 	var err error
 	if optProcess, ok := process.(interface {
 		RenderWithOptions(context.Context, string, json.RawMessage, renderproc.Sink, renderproc.RenderOptions) error

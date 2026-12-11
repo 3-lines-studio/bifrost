@@ -41,6 +41,7 @@ type Options struct {
 	StaticWorkers       int
 	SourceMaps          bool
 	HostBun             bool
+	AOT                 bool
 	ViteConfig          string
 	AssetBase           string
 	TargetOS            string
@@ -320,16 +321,9 @@ func Build(ctx context.Context, options Options) error {
 	}
 	buildRender := needsRender && !options.Development
 	embedRuntime := needsProductionRuntime && !options.Development
-	embedScript := embedRuntime && options.HostBun
+	embedScript := embedRuntime && options.HostBun && !options.AOT
 	var runtimeRef *protocol.FileRef
 	runtimeKind := ""
-	if embedRuntime && !embedScript {
-		ref, err := buildRuntime(ctx, describe.SourceRoot, temporary, options.TargetOS, options.TargetArch)
-		if err != nil {
-			return err
-		}
-		runtimeRef = &ref
-	}
 
 	var views []protocol.BuiltView
 	var clientFiles []protocol.FileRef
@@ -352,6 +346,26 @@ func Build(ctx context.Context, options Options) error {
 	if !options.Development {
 		if err := pruneBuildOnlyServerArtifacts(temporary, routes, views); err != nil {
 			return err
+		}
+	}
+	if embedRuntime && !embedScript {
+		if options.AOT {
+			entries := collectServerEntryPaths(views)
+			ref, err := buildAOTRuntime(ctx, describe.SourceRoot, temporary, options.TargetOS, options.TargetArch, entries)
+			if err != nil {
+				return err
+			}
+			runtimeRef = &ref
+			runtimeKind = "aot"
+			if err := pruneAOTEmbeddedServerArtifacts(temporary, views); err != nil {
+				return err
+			}
+		} else {
+			ref, err := buildRuntime(ctx, describe.SourceRoot, temporary, options.TargetOS, options.TargetArch)
+			if err != nil {
+				return err
+			}
+			runtimeRef = &ref
 		}
 	}
 	if embedScript {
@@ -387,7 +401,7 @@ func Build(ctx context.Context, options Options) error {
 	if err := validatePublicOwnership(describe.Spec, public); err != nil {
 		return err
 	}
-	bunVersion, _ := commandOutput(ctx, describe.SourceRoot, "bun", "--version")
+	bunVersion, _ := commandOutput(ctx, describe.SourceRoot, bunExecutable(), "--version")
 	viteVersion := view.PackageVersion(describe.SourceRoot, "vite")
 	viewToolchain, err := fw.Toolchain(describe.SourceRoot)
 	if err != nil {
@@ -789,6 +803,13 @@ func writeRuntimeScript(output string) (protocol.FileRef, error) {
 	return fileRef(output, destination)
 }
 
+func bunExecutable() string {
+	if value := strings.TrimSpace(os.Getenv("BIFROST_BUN")); value != "" {
+		return value
+	}
+	return "bun"
+}
+
 func buildRuntime(ctx context.Context, sourceRoot, output, targetOS, targetArch string) (protocol.FileRef, error) {
 	source := filepath.Join(output, "entries", "runtime.ts")
 	if err := os.WriteFile(source, []byte(renderproc.RuntimeSource), 0o644); err != nil {
@@ -800,7 +821,7 @@ func buildRuntime(ctx context.Context, sourceRoot, output, targetOS, targetArch 
 		args = append(args, "--target="+target)
 	}
 	args = append(args, "--outfile", destination)
-	command := exec.CommandContext(ctx, "bun", args...)
+	command := exec.CommandContext(ctx, bunExecutable(), args...)
 	command.Dir = sourceRoot
 	command.Stdout = os.Stdout
 	command.Stderr = os.Stderr
@@ -808,6 +829,122 @@ func buildRuntime(ctx context.Context, sourceRoot, output, targetOS, targetArch 
 		return protocol.FileRef{}, commandError(command, err)
 	}
 	return fileRef(output, destination)
+}
+
+func collectServerEntryPaths(views []protocol.BuiltView) []string {
+	seen := make(map[string]struct{}, len(views))
+	entries := make([]string, 0, len(views))
+	for _, item := range views {
+		if item.Server == nil || item.Server.Entry.Path == "" {
+			continue
+		}
+		entryPath := filepath.ToSlash(item.Server.Entry.Path)
+		if _, exists := seen[entryPath]; exists {
+			continue
+		}
+		seen[entryPath] = struct{}{}
+		entries = append(entries, entryPath)
+	}
+	slices.Sort(entries)
+	return entries
+}
+
+func generateAOTRuntimeSource(baseRuntime string, serverEntries []string) (string, error) {
+	const (
+		urlImport = "import { pathToFileURL } from \"node:url\";\nimport path from \"node:path\";\n"
+		dynImport = `    const absolute = path.resolve(input.entry);
+    let module = modules.get(absolute);
+    if (!module) {
+      module = await import(pathToFileURL(absolute).href);
+      modules.set(absolute, module);
+    }`
+		modCache = "const modules = new Map<string, any>();\n"
+	)
+	if !strings.Contains(baseRuntime, urlImport) || !strings.Contains(baseRuntime, dynImport) || !strings.Contains(baseRuntime, modCache) {
+		return "", errors.New("bifrost: internal runtime.ts template is incompatible with AOT static import generation")
+	}
+
+	var imports strings.Builder
+	var mapEntries strings.Builder
+	basenameCounts := make(map[string]int, len(serverEntries))
+	for _, entry := range serverEntries {
+		slash := filepath.ToSlash(entry)
+		base := slash
+		if idx := strings.LastIndex(slash, "/"); idx >= 0 {
+			base = slash[idx+1:]
+		}
+		basenameCounts[base]++
+	}
+	for i, entry := range serverEntries {
+		slash := filepath.ToSlash(entry)
+		relImport := "../" + strings.TrimPrefix(slash, "./")
+		fmt.Fprintf(&imports, "import * as m_%d from %s;\n", i, strconv.Quote(relImport))
+		fmt.Fprintf(&mapEntries, "  [%s, m_%d],\n", strconv.Quote(slash), i)
+		base := slash
+		if idx := strings.LastIndex(slash, "/"); idx >= 0 {
+			base = slash[idx+1:]
+		}
+		if base != slash && basenameCounts[base] == 1 {
+			fmt.Fprintf(&mapEntries, "  [%s, m_%d],\n", strconv.Quote(base), i)
+		}
+	}
+
+	staticLookup := `    const normalized = input.entry.replaceAll("\\", "/");
+    const marker = "/ssr/";
+    const markerIdx = normalized.lastIndexOf(marker);
+    const key = markerIdx >= 0 ? normalized.slice(markerIdx + 1) : normalized;
+    const slashIdx = normalized.lastIndexOf("/");
+    const base = slashIdx >= 0 ? normalized.slice(slashIdx + 1) : normalized;
+    const module = staticModules.get(key) ?? staticModules.get(base);
+    if (!module) {
+      throw new Error(` + "`module ${input.entry} not found in AOT bundle`" + `);
+    }`
+
+	body := strings.Replace(baseRuntime, urlImport, "", 1)
+	body = strings.Replace(body, dynImport, staticLookup, 1)
+	body = strings.Replace(body, modCache, "", 1)
+
+	var out strings.Builder
+	out.WriteString(imports.String())
+	out.WriteString("\nconst staticModules = new Map<string, { render?: (...args: any[]) => any }>([\n")
+	out.WriteString(mapEntries.String())
+	out.WriteString("]);\n\n")
+	out.WriteString(body)
+	return out.String(), nil
+}
+
+func buildAOTRuntime(ctx context.Context, sourceRoot, output, targetOS, targetArch string, serverEntries []string) (protocol.FileRef, error) {
+	generated, err := generateAOTRuntimeSource(renderproc.RuntimeSource, serverEntries)
+	if err != nil {
+		return protocol.FileRef{}, err
+	}
+	source := filepath.Join(output, "entries", "runtime.ts")
+	if err := os.WriteFile(source, []byte(generated), 0o644); err != nil {
+		return protocol.FileRef{}, err
+	}
+	destination := filepath.Join(output, "runtime", "bifrost-renderer")
+	args := []string{"build", source, "--compile", "--minify", "--aot", "--trim"}
+	if target := bunCompileTarget(targetOS, targetArch); target != "" {
+		args = append(args, "--target="+target)
+	}
+	args = append(args, "--outfile", destination)
+	command := exec.CommandContext(ctx, bunExecutable(), args...)
+	command.Dir = sourceRoot
+	command.Stdout = os.Stdout
+	command.Stderr = os.Stderr
+	if err := command.Run(); err != nil {
+		return protocol.FileRef{}, fmt.Errorf("%w (--aot requires Bun 1.5+, currently available via bun upgrade --canary)", commandError(command, err))
+	}
+	return fileRef(output, destination)
+}
+
+func pruneAOTEmbeddedServerArtifacts(output string, views []protocol.BuiltView) error {
+	for i := range views {
+		if views[i].Server != nil {
+			views[i].Server.Imports = nil
+		}
+	}
+	return os.RemoveAll(filepath.Join(output, "ssr"))
 }
 
 type viteManifestEntry struct {

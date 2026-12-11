@@ -67,6 +67,7 @@ func runBuild(args []string) error {
 	sourceMaps := flags.Bool("sourcemaps", false, "include inline production source maps")
 	hostBun := flags.Bool("host-bun", true, "run the renderer with Bun from the host (default); the app shortens by about 105 MB")
 	embedBun := flags.Bool("embed-bun", false, "compile Bun into the app binary instead of using the host Bun")
+	aot := flags.Bool("aot", false, "compile Bun and SSR views to native machine code ahead of time (requires Bun 1.5+; implies --embed-bun)")
 	viteConfig := flags.String("vite-config", "", "path to the Vite configuration file")
 	target := flags.String("target", "", "cross-build target (e.g. linux/amd64, linux/arm64)")
 	assetBase := flags.String("asset-base", "", "external CDN base URL for /_bifrost/dist/ assets (e.g. https://cdn.example.com)")
@@ -111,7 +112,8 @@ func runBuild(args []string) error {
 		Output:        *output,
 		StaticWorkers: *staticWorkers,
 		SourceMaps:    *sourceMaps,
-		HostBun:       *hostBun && !*embedBun,
+		HostBun:       *hostBun && !*embedBun && !*aot,
+		AOT:           *aot,
 		ViteConfig:    *viteConfig,
 		AssetBase:     *assetBase,
 		TargetOS:      targetOS,
