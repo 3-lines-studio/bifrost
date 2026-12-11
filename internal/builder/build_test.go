@@ -283,3 +283,65 @@ func TestWriteRuntimeScript(t *testing.T) {
 		t.Fatal("script does not match the runtime source")
 	}
 }
+
+func TestGenerateAOTRuntimeSource(t *testing.T) {
+	source, err := generateAOTRuntimeSource(renderproc.RuntimeSource, []string{
+		"ssr/aaa-server-111.js",
+		"ssr/bbb-server-222.js",
+	})
+	if err != nil {
+		t.Fatalf("generateAOTRuntimeSource failed: %v", err)
+	}
+	for _, want := range []string{
+		`import * as m_0 from "../ssr/aaa-server-111.js";`,
+		`import * as m_1 from "../ssr/bbb-server-222.js";`,
+		`["ssr/aaa-server-111.js", m_0]`,
+		`["aaa-server-111.js", m_0]`,
+		`["ssr/bbb-server-222.js", m_1]`,
+		`staticModules.get(key) ?? staticModules.get(base)`,
+	} {
+		if !strings.Contains(source, want) {
+			t.Fatalf("generated AOT source missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"node:url", "node:path", "await import("} {
+		if strings.Contains(source, forbidden) {
+			t.Fatalf("generated AOT source still contains %q", forbidden)
+		}
+	}
+	if _, err := generateAOTRuntimeSource("console.log('drifted')", nil); err == nil {
+		t.Fatal("expected error for incompatible runtime template")
+	}
+}
+
+func TestPruneAOTEmbeddedServerArtifacts(t *testing.T) {
+	output := t.TempDir()
+	ssrFile := filepath.Join(output, "ssr", "view-server.js")
+	if err := os.MkdirAll(filepath.Dir(ssrFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ssrFile, []byte("export function render() {}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	views := []protocol.BuiltView{
+		{
+			ID: "abc",
+			Server: &protocol.ServerAssets{
+				Entry:   protocol.FileRef{Path: "ssr/view-server.js", Hash: "00", Size: 27},
+				Imports: []protocol.FileRef{{Path: "ssr/chunks/a.js", Hash: "11", Size: 10}},
+			},
+		},
+	}
+	if err := pruneAOTEmbeddedServerArtifacts(output, views); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(output, "ssr")); !os.IsNotExist(err) {
+		t.Fatalf("expected ssr directory to be removed, stat err = %v", err)
+	}
+	if views[0].Server == nil || views[0].Server.Entry.Path != "ssr/view-server.js" {
+		t.Fatal("expected Server.Entry to be preserved as render key")
+	}
+	if len(views[0].Server.Imports) != 0 {
+		t.Fatalf("expected Server.Imports to be cleared, got %v", views[0].Server.Imports)
+	}
+}

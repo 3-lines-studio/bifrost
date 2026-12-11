@@ -373,3 +373,52 @@ func TestManifestValidatesMixedFrameworkApp(t *testing.T) {
 		t.Fatal("expected error when svelte route view framework mismatches")
 	}
 }
+
+func TestValidateManifestAllowsAOTRuntimeWithoutServerFiles(t *testing.T) {
+	files := fstest.MapFS{}
+	clientRef := addFixtureFile(files, "dist/home.js", "console.log('home')")
+	runtimeRef := addFixtureFile(files, "runtime/bifrost-renderer", "#!/bin/sh\n")
+	// Note: ssr/home-server.js is intentionally absent from assets because it is compiled into the AOT binary.
+	serverRef := protocol.FileRef{Path: "ssr/home-server.js", Hash: digestString("export function render() {}"), Size: 27}
+
+	app, err := newApp(Config{
+		SourceRoot: t.TempDir(),
+		Framework:  "svelte",
+		Routes: []Route{
+			Server("/{$}", "pages/home.svelte", nil),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := protocol.Manifest{
+		Schema:      protocol.Schema,
+		SpecHash:    app.specHash,
+		BuildID:     digestString("aot-build"),
+		Toolchain:   protocol.Toolchain{Bifrost: "1.5.2", Bun: "1.5.0", Vite: "8.4.1", View: "svelte", ViewVersion: "5.59.2"},
+		Runtime:     &runtimeRef,
+		RuntimeKind: "aot",
+		Views: []protocol.BuiltView{
+			{
+				ID:     digestString("home"),
+				Source: "pages/home.svelte",
+				Mode:   "hydrate",
+				Client: protocol.AssetSet{Entry: clientRef},
+				Server: &protocol.ServerAssets{Entry: serverRef},
+			},
+		},
+		Routes: []protocol.BuiltRoute{
+			{Pattern: "/{$}", Kind: "server", ViewID: digestString("home")},
+		},
+		ClientFiles: []protocol.FileRef{clientRef},
+	}
+	if _, err := validateManifest(files, app.spec, app.specHash, manifest); err != nil {
+		t.Fatalf("valid AOT manifest failed: %v", err)
+	}
+
+	manifestNoRuntime := manifest
+	manifestNoRuntime.Runtime = nil
+	if _, err := validateManifest(files, app.spec, app.specHash, manifestNoRuntime); err == nil {
+		t.Fatal("expected error when aot runtime kind omits runtime artifact")
+	}
+}

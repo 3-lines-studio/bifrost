@@ -135,7 +135,7 @@ func validateManifest(assets fs.FS, spec protocol.Spec, specHash string, manifes
 			return nil, fmt.Errorf("bifrost: duplicate manifest view ID %q", view.ID)
 		}
 		views[view.ID] = view
-		for _, file := range viewFiles(view) {
+		for _, file := range viewFiles(view, manifest.RuntimeKind != "aot") {
 			if err := collectFile(files, file); err != nil {
 				return nil, fmt.Errorf("bifrost: view %q: %w", view.ID, err)
 			}
@@ -212,11 +212,11 @@ func validateManifest(assets fs.FS, spec protocol.Spec, specHash string, manifes
 		return nil, fmt.Errorf("bifrost: manifest is missing routes: %s", strings.Join(missing, ", "))
 	}
 
-	if manifest.RuntimeKind != "" && manifest.RuntimeKind != "bun" {
+	if manifest.RuntimeKind != "" && manifest.RuntimeKind != "bun" && manifest.RuntimeKind != "aot" {
 		return nil, fmt.Errorf("bifrost: unsupported runtime kind %q", manifest.RuntimeKind)
 	}
-	if manifest.RuntimeKind == "bun" && manifest.Runtime == nil {
-		return nil, errors.New("bifrost: bun runtime requires a runtime artifact")
+	if (manifest.RuntimeKind == "bun" || manifest.RuntimeKind == "aot") && manifest.Runtime == nil {
+		return nil, fmt.Errorf("bifrost: %s runtime requires a runtime artifact", manifest.RuntimeKind)
 	}
 	if needsRuntime && manifest.Runtime == nil && os.Getenv("BIFROST_DEV_DIR") == "" {
 		return nil, errors.New("bifrost: server routes require a renderer runtime")
@@ -441,16 +441,16 @@ func validDigest(value string) bool {
 	return err == nil
 }
 
-func viewFiles(view protocol.BuiltView) []protocol.FileRef {
+func viewFiles(view protocol.BuiltView, includeServer bool) []protocol.FileRef {
 	serverFiles := 0
-	if view.Server != nil {
+	if includeServer && view.Server != nil {
 		serverFiles = 1 + len(view.Server.Imports)
 	}
 	files := make([]protocol.FileRef, 0, 1+len(view.Client.Styles)+len(view.Client.Imports)+serverFiles)
 	files = append(files, view.Client.Entry)
 	files = append(files, view.Client.Styles...)
 	files = append(files, view.Client.Imports...)
-	if view.Server != nil {
+	if includeServer && view.Server != nil {
 		files = append(files, view.Server.Entry)
 		files = append(files, view.Server.Imports...)
 	}

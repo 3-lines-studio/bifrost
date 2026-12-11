@@ -1719,11 +1719,13 @@ pub fn verify_manifest_hashes(assets: &Dir<'_>, manifest: &Manifest) -> Result<(
     if let Some(ref rt) = manifest.runtime {
         verify_file_ref(assets, rt)?;
     }
-    for view in &manifest.views {
-        if let Some(ref srv) = view.server {
-            verify_file_ref(assets, &srv.entry)?;
-            for imp in &srv.imports {
-                verify_file_ref(assets, imp)?;
+    if manifest.runtime_kind != "aot" {
+        for view in &manifest.views {
+            if let Some(ref srv) = view.server {
+                verify_file_ref(assets, &srv.entry)?;
+                for imp in &srv.imports {
+                    verify_file_ref(assets, imp)?;
+                }
             }
         }
     }
@@ -1969,7 +1971,7 @@ pub async fn compile_runtime(
             BunIpcRenderer::attach_socket(shared_sock, render_queue)
                 .await
                 .map_err(Error::new)?
-        } else if manifest.runtime_kind == "binary" {
+        } else if manifest.runtime_kind != "bun" {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -2072,9 +2074,15 @@ pub async fn compile_runtime(
             let entry = view
                 .server
                 .as_ref()
-                .map(|s| match runtime_dir.as_ref() {
-                    Some(d) => d.join(&s.entry.path).to_string_lossy().into_owned(),
-                    None => s.entry.path.clone(),
+                .map(|s| {
+                    if manifest.runtime_kind == "aot" {
+                        s.entry.path.clone()
+                    } else {
+                        match runtime_dir.as_ref() {
+                            Some(d) => d.join(&s.entry.path).to_string_lossy().into_owned(),
+                            None => s.entry.path.clone(),
+                        }
+                    }
                 })
                 .unwrap_or_default();
             (shell, entry)
@@ -2456,5 +2464,57 @@ mod tests {
         };
         let err = verify_manifest_hashes(&DIR, &manifest).unwrap_err();
         assert!(err.to_string().contains("corrupt artifact"));
+    }
+
+    #[test]
+    fn verify_manifest_hashes_allows_aot_without_ssr_files() {
+        const RUNTIME_BYTES: &[u8] = b"aot-binary";
+        const RT_FILE: File<'static> = File::new("runtime/bifrost-renderer", RUNTIME_BYTES);
+        static RT_ENTRIES: &[DirEntry<'static>] = &[DirEntry::File(RT_FILE)];
+        static ROOT_ENTRIES: &[DirEntry<'static>] = &[DirEntry::Dir(Dir::new("runtime", RT_ENTRIES))];
+        static ROOT: Dir<'static> = Dir::new("", ROOT_ENTRIES);
+
+        let rt_hash = crate::protocol::sha256_hex(RUNTIME_BYTES);
+        let manifest = Manifest {
+            schema: SCHEMA,
+            spec_hash: "abc".into(),
+            build_id: "def".into(),
+            toolchain: Default::default(),
+            runtime: Some(FileRef {
+                path: "runtime/bifrost-renderer".into(),
+                hash: rt_hash,
+                size: RUNTIME_BYTES.len() as i64,
+            }),
+            runtime_kind: "aot".into(),
+            asset_base: String::new(),
+            views: vec![crate::protocol::BuiltView {
+                id: "v1".into(),
+                source: "app/page.svelte".into(),
+                mode: "hydrate".into(),
+                framework: String::new(),
+                client: crate::protocol::AssetSet {
+                    entry: FileRef {
+                        path: "dist/home.js".into(),
+                        hash: String::new(),
+                        size: 0,
+                    },
+                    styles: vec![],
+                    imports: vec![],
+                },
+                server: Some(crate::protocol::ServerAssets {
+                    entry: FileRef {
+                        path: "ssr/home-server.js".into(),
+                        hash: "00".repeat(32),
+                        size: 42,
+                    },
+                    imports: vec![],
+                }),
+            }],
+            routes: vec![],
+            client_files: vec![],
+            public: vec![],
+            encoded: vec![],
+        };
+        verify_manifest_hashes(&ROOT, &manifest).expect("AOT manifest without ssr files should pass");
     }
 }

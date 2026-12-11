@@ -37,6 +37,7 @@ pub struct BuildOptions {
     pub static_workers: usize,
     pub source_maps: bool,
     pub host_bun: bool,
+    pub aot: bool,
     pub vite_config: String,
     pub asset_base: String,
     pub target_os: String,
@@ -60,6 +61,7 @@ impl Default for BuildOptions {
             static_workers: 4,
             source_maps: false,
             host_bun: true,
+            aot: false,
             vite_config: String::new(),
             asset_base: String::new(),
             target_os: String::new(),
@@ -264,18 +266,10 @@ async fn run_build_in_staging(
     let needs_production_runtime = describe.spec.routes.iter().any(|r| r.kind == "server");
     let build_render = needs_render && !options.development;
     let embed_runtime = needs_production_runtime && !options.development;
-    let embed_script = embed_runtime && options.host_bun;
+    let embed_script = embed_runtime && options.host_bun && !options.aot;
 
     let mut runtime_ref: Option<FileRef> = None;
     let mut runtime_kind = String::new();
-    if embed_runtime && !embed_script {
-        runtime_ref = Some(build_runtime(
-            source_root,
-            temporary,
-            &options.target_os,
-            &options.target_arch,
-        )?);
-    }
 
     let (mut views, client_files) = if options.external_development {
         collect_external_dev_views(temporary, &plans, fw)?
@@ -303,6 +297,28 @@ async fn run_build_in_staging(
         prune_build_only_server_artifacts(temporary, &routes, &mut views)?;
     }
 
+    if embed_runtime && !embed_script {
+        if options.aot {
+            let entries = collect_server_entry_paths(&views);
+            runtime_ref = Some(build_aot_runtime(
+                source_root,
+                temporary,
+                &options.target_os,
+                &options.target_arch,
+                &entries,
+            )?);
+            runtime_kind = "aot".to_string();
+            prune_aot_embedded_server_artifacts(temporary, &mut views)?;
+        } else {
+            runtime_ref = Some(build_runtime(
+                source_root,
+                temporary,
+                &options.target_os,
+                &options.target_arch,
+            )?);
+        }
+    }
+
     if embed_script {
         runtime_ref = Some(write_runtime_script(temporary)?);
         runtime_kind = "bun".to_string();
@@ -327,7 +343,8 @@ async fn run_build_in_staging(
     let public = copy_public(source_root, temporary)?;
     validate_public_ownership(&describe.spec, &public)?;
 
-    let bun_version = command_output(source_root, "bun", &["--version"])
+    let bun_exe = bun_bin();
+    let bun_version = command_output(source_root, &bun_exe, &["--version"])
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
     let vite_version = package_version(source_root, "vite");
@@ -659,6 +676,14 @@ fn write_runtime_script(output: &Path) -> Result<FileRef, String> {
     file_ref(output, &dest)
 }
 
+fn bun_bin() -> String {
+    std::env::var("BIFROST_BUN")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "bun".to_string())
+}
+
 fn build_runtime(
     source_root: &Path,
     output: &Path,
@@ -681,17 +706,161 @@ fn build_runtime(
     args.push("--outfile".to_string());
     args.push(dest.to_string_lossy().into_owned());
 
-    let status = Command::new("bun")
+    let bun = bun_bin();
+    let status = Command::new(&bun)
         .args(&args)
         .current_dir(source_root)
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .status()
-        .map_err(|e| format!("bifrost: run bun build --compile: {e}"))?;
+        .map_err(|e| format!("bifrost: run {bun} build --compile: {e}"))?;
     if !status.success() {
         return Err(format!("bifrost: bun build --compile failed ({status})"));
     }
     file_ref(output, &dest)
+}
+
+fn collect_server_entry_paths(views: &[BuiltView]) -> Vec<String> {
+    let mut entries: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for view in views {
+        let Some(ref server) = view.server else {
+            continue;
+        };
+        if server.entry.path.is_empty() {
+            continue;
+        }
+        let slash = server.entry.path.replace('\\', "/");
+        if seen.insert(slash.clone()) {
+            entries.push(slash);
+        }
+    }
+    entries.sort();
+    entries
+}
+
+fn generate_aot_runtime_source(
+    base_runtime: &str,
+    server_entries: &[String],
+) -> Result<String, String> {
+    const URL_IMPORT: &str =
+        "import { pathToFileURL } from \"node:url\";\nimport path from \"node:path\";\n";
+    const DYN_IMPORT: &str = "    const absolute = path.resolve(input.entry);\n    let module = modules.get(absolute);\n    if (!module) {\n      module = await import(pathToFileURL(absolute).href);\n      modules.set(absolute, module);\n    }";
+    const MOD_CACHE: &str = "const modules = new Map<string, any>();\n";
+
+    if !base_runtime.contains(URL_IMPORT)
+        || !base_runtime.contains(DYN_IMPORT)
+        || !base_runtime.contains(MOD_CACHE)
+    {
+        return Err(
+            "bifrost: internal runtime.ts template is incompatible with AOT static import generation"
+                .to_string(),
+        );
+    }
+
+    let mut basename_counts: HashMap<&str, usize> = HashMap::new();
+    for entry in server_entries {
+        let base = entry.rsplit('/').next().unwrap_or(entry.as_str());
+        *basename_counts.entry(base).or_insert(0) += 1;
+    }
+
+    let mut imports = String::new();
+    let mut map_entries = String::new();
+    for (i, entry) in server_entries.iter().enumerate() {
+        let trimmed = entry.strip_prefix("./").unwrap_or(entry.as_str());
+        let rel_import = format!("../{trimmed}");
+        let quoted_import = js_quote(&rel_import);
+        let quoted_key = js_quote(entry);
+        imports.push_str(&format!("import * as m_{i} from {quoted_import};\n"));
+        map_entries.push_str(&format!("  [{quoted_key}, m_{i}],\n"));
+        let base = entry.rsplit('/').next().unwrap_or(entry.as_str());
+        if base != entry.as_str() && basename_counts.get(base).copied().unwrap_or(0) == 1 {
+            let quoted_base = js_quote(base);
+            map_entries.push_str(&format!("  [{quoted_base}, m_{i}],\n"));
+        }
+    }
+
+    let static_lookup = r#"    const normalized = input.entry.replaceAll("\\", "/");
+    const marker = "/ssr/";
+    const markerIdx = normalized.lastIndexOf(marker);
+    const key = markerIdx >= 0 ? normalized.slice(markerIdx + 1) : normalized;
+    const slashIdx = normalized.lastIndexOf("/");
+    const base = slashIdx >= 0 ? normalized.slice(slashIdx + 1) : normalized;
+    const module = staticModules.get(key) ?? staticModules.get(base);
+    if (!module) {
+      throw new Error(`module ${input.entry} not found in AOT bundle`);
+    }"#;
+
+    let body = base_runtime
+        .replacen(URL_IMPORT, "", 1)
+        .replacen(DYN_IMPORT, static_lookup, 1)
+        .replacen(MOD_CACHE, "", 1);
+
+    let mut out = String::with_capacity(imports.len() + map_entries.len() + body.len() + 128);
+    out.push_str(&imports);
+    out.push_str("\nconst staticModules = new Map<string, { render?: (...args: any[]) => any }>([\n");
+    out.push_str(&map_entries);
+    out.push_str("]);\n\n");
+    out.push_str(&body);
+    Ok(out)
+}
+
+fn build_aot_runtime(
+    source_root: &Path,
+    output: &Path,
+    target_os: &str,
+    target_arch: &str,
+    server_entries: &[String],
+) -> Result<FileRef, String> {
+    let generated = generate_aot_runtime_source(RUNTIME_SOURCE, server_entries)?;
+    let source = output.join("entries").join("runtime.ts");
+    fs::write(&source, generated).map_err(|e| format!("bifrost: write AOT runtime.ts: {e}"))?;
+    let dest = output.join("runtime").join("bifrost-renderer");
+    let mut args = vec![
+        "build".to_string(),
+        source.to_string_lossy().into_owned(),
+        "--compile".to_string(),
+        "--minify".to_string(),
+        "--aot".to_string(),
+        "--trim".to_string(),
+    ];
+    let target = bun_compile_target(target_os, target_arch);
+    if !target.is_empty() {
+        args.push(format!("--target={target}"));
+    }
+    args.push("--outfile".to_string());
+    args.push(dest.to_string_lossy().into_owned());
+
+    let bun = bun_bin();
+    let status = Command::new(&bun)
+        .args(&args)
+        .current_dir(source_root)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|e| format!("bifrost: run {bun} build --compile --aot: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "bifrost: bun build --compile --aot failed ({status}) — --aot requires Bun 1.5+, currently available via bun upgrade --canary"
+        ));
+    }
+    file_ref(output, &dest)
+}
+
+fn prune_aot_embedded_server_artifacts(
+    output: &Path,
+    views: &mut [BuiltView],
+) -> Result<(), String> {
+    for view in views.iter_mut() {
+        if let Some(ref mut server) = view.server {
+            server.imports.clear();
+        }
+    }
+    let ssr_dir = output.join("ssr");
+    if ssr_dir.exists() {
+        fs::remove_dir_all(&ssr_dir).map_err(|e| format!("bifrost: remove ssr dir: {e}"))?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1619,4 +1788,73 @@ fn supported_bun_version(version: &str) -> bool {
     let major = parts.next().and_then(|p| p.parse::<u32>().ok());
     let minor = parts.next().and_then(|p| p.parse::<u32>().ok());
     matches!((major, minor), (Some(1), Some(m)) if m >= 3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_aot_runtime_source_replaces_dynamic_imports() {
+        let entries = vec![
+            "ssr/aaa-server-111.js".to_string(),
+            "ssr/bbb-server-222.js".to_string(),
+        ];
+        let src = generate_aot_runtime_source(RUNTIME_SOURCE, &entries)
+            .expect("AOT runtime generation should succeed");
+        assert!(src.contains("import * as m_0 from \"../ssr/aaa-server-111.js\";"));
+        assert!(src.contains("import * as m_1 from \"../ssr/bbb-server-222.js\";"));
+        assert!(src.contains("[\"ssr/aaa-server-111.js\", m_0]"));
+        assert!(src.contains("[\"aaa-server-111.js\", m_0]"));
+        assert!(src.contains("staticModules.get(key) ?? staticModules.get(base)"));
+        assert!(!src.contains("node:url"));
+        assert!(!src.contains("node:path"));
+        assert!(!src.contains("await import("));
+        assert!(generate_aot_runtime_source("console.log('drifted')", &[]).is_err());
+    }
+
+    #[test]
+    fn prune_aot_embedded_server_artifacts_removes_ssr_dir() {
+        let tmp = std::env::temp_dir().join(format!("bifrost-aot-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("ssr")).unwrap();
+        fs::write(tmp.join("ssr/view-server.js"), "export function render() {}").unwrap();
+
+        let mut views = vec![BuiltView {
+            id: "abc".into(),
+            source: "app/page.svelte".into(),
+            mode: "hydrate".into(),
+            framework: String::new(),
+            client: AssetSet {
+                entry: FileRef {
+                    path: "dist/view.js".into(),
+                    hash: "00".into(),
+                    size: 0,
+                },
+                styles: vec![],
+                imports: vec![],
+            },
+            server: Some(ServerAssets {
+                entry: FileRef {
+                    path: "ssr/view-server.js".into(),
+                    hash: "00".into(),
+                    size: 27,
+                },
+                imports: vec![FileRef {
+                    path: "ssr/chunks/a.js".into(),
+                    hash: "11".into(),
+                    size: 10,
+                }],
+            }),
+        }];
+
+        prune_aot_embedded_server_artifacts(&tmp, &mut views).unwrap();
+        assert!(!tmp.join("ssr").exists());
+        assert_eq!(
+            views[0].server.as_ref().unwrap().entry.path,
+            "ssr/view-server.js"
+        );
+        assert!(views[0].server.as_ref().unwrap().imports.is_empty());
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
